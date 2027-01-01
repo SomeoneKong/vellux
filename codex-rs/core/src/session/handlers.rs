@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::Submission;
 use super::sampling_interrupt::SamplingInterrupt;
 use super::submission::SubmissionOp;
@@ -485,6 +486,21 @@ pub async fn set_thread_memory_mode(sess: &Arc<Session>, sub_id: String, mode: T
 pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     // An idle callback can resume after shutdown, even on threads without a reporter.
     sess.shutting_down.cancel();
+    crate::tools::handlers::vellux_tools::stop_cron_scheduler(sess);
+    let shutdown_cfg = sess.get_config().await;
+    if shutdown_cfg.vellux.uses_hooks() {
+        let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+            sess,
+            shutdown_cfg.codex_home.as_path(),
+            shutdown_cfg.cwd.as_path(),
+            vellux_core::VelluxHookEvent::SessionEnd,
+            "SessionEnd",
+            &sess.thread_id.to_string(),
+            serde_json::json!({ "thread_id": sess.thread_id.to_string() }),
+        )
+        .await;
+    }
+    crate::tools::handlers::vellux_tools::shutdown_peer_inbox(sess);
     sess.cancel_cloud_catalog_refreshes();
     sess.approval_publications.close();
     if let Some(reporting) = &sess.outcome_reporting {
@@ -501,6 +517,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
         sess.conversation.shutdown(),
         sess.abort_turn(TurnAbortReason::Interrupted),
     );
+    crate::tools::handlers::vellux_tools::prune_session_cron_jobs(sess, &shutdown_cfg);
     if let Err(err) = conversation_shutdown {
         warn!("failed to shut down realtime conversation: {err}");
     }

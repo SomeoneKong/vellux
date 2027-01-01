@@ -1,7 +1,10 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Snapshot coverage for the public exec command's argument help.
 
 use super::MultitoolCli;
+use super::Subcommand;
 use clap::CommandFactory;
+use clap::Parser;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -40,4 +43,29 @@ fn exec_help_documents_cyber_access_program() {
 
               [possible values: standard, daybreak_blue, daybreak_red]
     ");
+}
+
+#[test]
+fn parses_name_flag_for_interactive_and_exec() {
+    let tui_long = MultitoolCli::try_parse_from(["vellux", "--name", "alpha", "hello"])
+        .expect("interactive --name should parse");
+    assert_eq!(tui_long.interactive.name.as_deref(), Some("alpha"));
+    assert_eq!(tui_long.interactive.prompt.as_deref(), Some("hello"));
+
+    let tui_short = MultitoolCli::try_parse_from(["vellux", "-n", "alpha-short"])
+        .expect("interactive -n should parse");
+    assert_eq!(tui_short.interactive.name.as_deref(), Some("alpha-short"));
+
+    let exec_after = MultitoolCli::try_parse_from(["vellux", "exec", "--name", "beta", "hi"])
+        .expect("exec --name should parse");
+    match exec_after.subcommand {
+        Some(Subcommand::Exec(exec_cli)) => {
+            assert_eq!(exec_cli.shared.name.as_deref(), Some("beta"));
+        }
+        other => panic!("expected exec subcommand, got {other:?}"),
+    }
+
+    let exec_root = MultitoolCli::try_parse_from(["vellux", "-n", "gamma", "exec", "hi"])
+        .expect("root -n before exec should parse");
+    assert_eq!(exec_root.interactive.name.as_deref(), Some("gamma"));
 }

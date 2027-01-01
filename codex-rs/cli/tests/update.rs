@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use anyhow::Result;
 use predicates::str::contains;
 use std::path::Path;
@@ -9,16 +10,23 @@ fn codex_command(codex_home: &Path) -> Result<assert_cmd::Command> {
     Ok(cmd)
 }
 
-#[cfg(debug_assertions)]
 #[tokio::test]
 async fn update_does_not_start_interactive_prompt() -> Result<()> {
     let codex_home = TempDir::new()?;
 
     codex_command(codex_home.path())?
+        .args(["update", "--help"])
+        .assert()
+        .success()
+        .stdout(contains("Self-update is disabled in Vellux"));
+
+    codex_command(codex_home.path())?
         .arg("update")
         .assert()
         .failure()
-        .stderr(contains("`codex update` is not available in debug builds"));
+        .stderr(contains(
+            "Self-update via upstream package managers is disabled in Vellux",
+        ));
 
     Ok(())
 }

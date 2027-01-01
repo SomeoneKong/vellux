@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 mod managed;
 mod model_catalog;
 mod registry;
@@ -1557,16 +1558,23 @@ impl ThreadManager {
         patch: ThreadMetadataPatch,
         include_archived: bool,
     ) -> CodexResult<StoredThread> {
+        let renamed_to = patch.name.as_ref().and_then(|opt| opt.clone());
         if let Ok(thread) = self.get_thread(thread_id).await {
             if thread.config_snapshot().await.ephemeral {
                 return Err(CodexErr::InvalidRequest(format!(
                     "ephemeral thread does not support metadata updates: {thread_id}"
                 )));
             }
-            return thread
+            let updated = thread
                 .update_thread_metadata(patch, include_archived)
                 .await
-                .map_err(|err| thread_store_metadata_update_error(thread_id, err));
+                .map_err(|err| thread_store_metadata_update_error(thread_id, err))?;
+            if let Some(ref new_name) = renamed_to {
+                crate::tools::handlers::vellux_tools::update_peer_inbox_name_for_thread(
+                    thread_id, new_name,
+                );
+            }
+            return Ok(updated);
         }
         let updated = self
             .state
@@ -1583,6 +1591,11 @@ impl ThreadManager {
                 }
                 err => thread_store_metadata_update_error(thread_id, err),
             })?;
+        if let Some(ref new_name) = renamed_to {
+            crate::tools::handlers::vellux_tools::update_peer_inbox_name_for_thread(
+                thread_id, new_name,
+            );
+        }
         match updated {
             Some(thread) => Ok(thread),
             None => self

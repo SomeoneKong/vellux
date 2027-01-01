@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::launch_flags::ExecLaunchFlags;
 use crate::launch_flags::PromptOptions;
 use clap::Args;
@@ -220,6 +221,7 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
         })
         .mut_arg("bypass_hook_trust", |arg| arg.global(true))
         .mut_arg("worktree", |arg| arg.global(true))
+        .mut_arg("name", |arg| arg.global(true))
 }
 
 #[derive(Debug, clap::Subcommand)]

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::sessions::records_cla::summarize_session_from_reader;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -27,8 +28,22 @@ pub struct ExternalMemoryFile {
 pub fn discover_external_memory_files(
     external_agent_home: &Path,
 ) -> io::Result<Vec<ExternalMemoryFile>> {
+    discover_external_memory_files_inner(external_agent_home, /*allow_session_scan*/ true)
+}
+
+/// Discovers external-agent project memory files without opening or scanning any `.jsonl` session files.
+pub fn discover_external_memory_files_without_sessions(
+    external_agent_home: &Path,
+) -> io::Result<Vec<ExternalMemoryFile>> {
+    discover_external_memory_files_inner(external_agent_home, /*allow_session_scan*/ false)
+}
+
+fn discover_external_memory_files_inner(
+    external_agent_home: &Path,
+    allow_session_scan: bool,
+) -> io::Result<Vec<ExternalMemoryFile>> {
     let mut files = Vec::new();
-    discover_project_memory(external_agent_home, &mut files)?;
+    discover_project_memory(external_agent_home, allow_session_scan, &mut files)?;
 
     files.sort_by(|left, right| {
         left.project_key
@@ -41,6 +56,7 @@ pub fn discover_external_memory_files(
 
 fn discover_project_memory(
     external_agent_home: &Path,
+    allow_session_scan: bool,
     files: &mut Vec<ExternalMemoryFile>,
 ) -> io::Result<()> {
     let projects_root = external_agent_home.join(EXTERNAL_PROJECTS_SUBDIR);
@@ -75,7 +91,11 @@ fn discover_project_memory(
             continue;
         }
         // Keep unscoped files so a failed lookup never looks like a deleted project.
-        let project_cwd = project_cwd_from_sessions(&project_entry.path())?;
+        let project_cwd = if allow_session_scan {
+            project_cwd_from_sessions(&project_entry.path())?
+        } else {
+            None
+        };
         for file in &mut files[start..] {
             file.project_cwd.clone_from(&project_cwd);
         }

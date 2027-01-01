@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
 use crate::error::ApiError;
@@ -5,13 +6,29 @@ use crate::provider::Provider;
 use bytes::Bytes;
 use codex_client::HttpTransport;
 use codex_client::RequestTelemetry;
+use codex_client::TransportError;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelsResponse;
 use http::HeaderMap;
+use http::HeaderValue;
 use http::Method;
+use http::StatusCode;
 use http::header::ETAG;
+use http::header::IF_NONE_MATCH;
 use std::sync::Arc;
 use url::Url;
+
+/// Result of a conditional `GET /models` request supporting `If-None-Match` / `304 Not Modified`.
+#[derive(Debug)]
+pub enum ModelsListResult {
+    Modified {
+        models: Vec<ModelInfo>,
+        etag: Option<String>,
+    },
+    NotModified {
+        etag: Option<String>,
+    },
+}
 
 pub struct ModelsClient<T: HttpTransport> {
     session: EndpointSession<T>,
@@ -88,6 +105,60 @@ impl<T: HttpTransport> ModelsClient<T> {
             })?;
 
         Ok((models, header_etag))
+    }
+
+    /// Fetches a catalog conditionally using `If-None-Match` when `if_none_match` is provided.
+    ///
+    /// Returns [`ModelsListResult::NotModified`] on HTTP `304 Not Modified` without decoding a body.
+    pub async fn list_models_conditional(
+        &self,
+        request_url: String,
+        mut extra_headers: HeaderMap,
+        if_none_match: Option<&str>,
+        response_body_limit_bytes: Option<usize>,
+    ) -> Result<ModelsListResult, ApiError> {
+        if let Some(etag) = if_none_match.filter(|value| !value.trim().is_empty())
+            && !extra_headers.contains_key(IF_NONE_MATCH)
+            && let Ok(header_value) = HeaderValue::from_str(etag)
+        {
+            extra_headers.insert(IF_NONE_MATCH, header_value);
+        }
+
+        match self
+            .list_models_raw(request_url, extra_headers, response_body_limit_bytes)
+            .await
+        {
+            Ok((body, header_etag)) => {
+                let ModelsResponse { models } =
+                    serde_json::from_slice::<ModelsResponse>(&body).map_err(|e| {
+                        ApiError::Stream(format!(
+                            "failed to decode models response: {:?} at line {} column {} (body: {} bytes)",
+                            e.classify(),
+                            e.line(),
+                            e.column(),
+                            body.len()
+                        ))
+                    })?;
+                Ok(ModelsListResult::Modified {
+                    models,
+                    etag: header_etag,
+                })
+            }
+            Err(ApiError::Transport(TransportError::Http {
+                status: StatusCode::NOT_MODIFIED,
+                headers,
+                ..
+            })) => {
+                let header_etag = headers
+                    .as_ref()
+                    .and_then(|map| map.get(ETAG))
+                    .and_then(|value| value.to_str().ok())
+                    .map(ToString::to_string)
+                    .or_else(|| if_none_match.map(ToString::to_string));
+                Ok(ModelsListResult::NotModified { etag: header_etag })
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Fetches a catalog using the provider's auth and retry policy without decoding it.
@@ -430,5 +501,67 @@ mod tests {
 
         assert_eq!(models.len(), 0);
         assert_eq!(etag, Some("\"abc\"".to_string()));
+    }
+
+    #[tokio::test]
+    async fn list_models_conditional_sends_if_none_match_and_handles_304() {
+        #[derive(Clone)]
+        struct NotModifiedTransport {
+            last_request: Arc<Mutex<Option<Request>>>,
+            etag: Option<String>,
+        }
+
+        impl HttpTransport for NotModifiedTransport {
+            async fn execute(&self, req: Request) -> Result<Response, TransportError> {
+                *self.last_request.lock().unwrap() = Some(req.clone());
+                let mut headers = HeaderMap::new();
+                if let Some(etag) = &self.etag {
+                    headers.insert(ETAG, etag.parse().unwrap());
+                }
+                Err(TransportError::Http {
+                    status: StatusCode::NOT_MODIFIED,
+                    url: Some(req.url),
+                    headers: Some(headers),
+                    body: None,
+                    retry_after: None,
+                })
+            }
+
+            async fn stream(&self, _req: Request) -> Result<StreamResponse, TransportError> {
+                Err(TransportError::Build("stream should not run".to_string()))
+            }
+        }
+
+        let transport = NotModifiedTransport {
+            last_request: Arc::new(Mutex::new(None)),
+            etag: Some("\"etag-v1\"".to_string()),
+        };
+        let provider = provider("https://example.com/api/codex");
+        let request_url = ModelsClient::<NotModifiedTransport>::request_url(&provider, "0.179.0");
+        let client = ModelsClient::new(transport.clone(), provider, Arc::new(DummyAuth));
+
+        let result = client
+            .list_models_conditional(
+                request_url,
+                HeaderMap::new(),
+                Some("\"etag-v1\""),
+                /*response_body_limit_bytes*/ None,
+            )
+            .await
+            .expect("304 should succeed as NotModified");
+
+        let sent = transport.last_request.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            sent.headers
+                .get(IF_NONE_MATCH)
+                .and_then(|value| value.to_str().ok()),
+            Some("\"etag-v1\"")
+        );
+        match result {
+            ModelsListResult::NotModified { etag } => {
+                assert_eq!(etag, Some("\"etag-v1\"".to_string()));
+            }
+            ModelsListResult::Modified { .. } => panic!("expected NotModified"),
+        }
     }
 }

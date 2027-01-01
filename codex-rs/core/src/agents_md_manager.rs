@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Resolves global, thread, and repository instructions into one validated snapshot.
 //! Refreshes are serialized; the state lock is never held while calling providers.
 //! Isolated reviewers can pin a captured repository snapshot without executor discovery.
@@ -18,6 +19,8 @@ use codex_utils_string::approx_tokens_from_byte_count;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio::sync::Semaphore;
+use vellux_core::InstructionFilesMode;
+use vellux_core::MemoryMode;
 
 /// Owns instruction sources, refresh serialization, and the applied snapshot.
 pub(crate) struct AgentsMdManager {
@@ -46,6 +49,9 @@ struct AgentsMdCache {
     selections: Option<Vec<TurnEnvironmentSelection>>,
     project_doc_max_bytes: usize,
     active_project_trust_level: Option<TrustLevel>,
+    vellux_enabled: bool,
+    vellux_instruction_mode: Option<InstructionFilesMode>,
+    vellux_memory_mode: Option<MemoryMode>,
     loaded: Option<Arc<LoadedAgentsMd>>,
 }
 
@@ -85,11 +91,17 @@ impl AgentsMdManager {
             .map(|environment| environment.selection.clone())
             .collect::<Vec<_>>();
         let active_project_trust_level = config.active_project.trust_level;
+        let vellux_enabled = config.vellux.uses_cc_instructions();
+        let vellux_instruction_mode = Some(config.vellux.instruction_files);
+        let vellux_memory_mode = Some(config.vellux.memory_mode);
         let (mut instructions, cached, refresh_repository) = {
             let mut state = self.state.lock().await;
             let refresh_repository = state.cache.selections.as_ref() != Some(&selections)
                 || state.cache.active_project_trust_level != active_project_trust_level
-                || state.cache.project_doc_max_bytes != config.project_doc_max_bytes;
+                || state.cache.project_doc_max_bytes != config.project_doc_max_bytes
+                || state.cache.vellux_enabled != vellux_enabled
+                || state.cache.vellux_instruction_mode != vellux_instruction_mode
+                || state.cache.vellux_memory_mode != vellux_memory_mode;
             if refresh_repository {
                 // Tightened read permissions must not leave inaccessible instructions visible,
                 // even if discovery fails or the caller cancels the refresh.
@@ -126,6 +138,22 @@ impl AgentsMdManager {
                 }
             }
 
+            if config.vellux.uses_cc_instructions()
+                && config.vellux.instruction_files == InstructionFilesMode::ManagedOnly
+            {
+                let mut state = self.state.lock().await;
+                state.cache = AgentsMdCache {
+                    selections: Some(selections),
+                    project_doc_max_bytes: config.project_doc_max_bytes,
+                    active_project_trust_level,
+                    vellux_enabled,
+                    vellux_instruction_mode,
+                    vellux_memory_mode,
+                    loaded: None,
+                };
+                return Ok(None);
+            }
+
             let loaded = if let Some(project) = &instructions.project_snapshot {
                 project.as_ref().clone()
             } else if refresh_repository {
@@ -133,7 +161,16 @@ impl AgentsMdManager {
             } else {
                 cached.as_deref().cloned().unwrap_or_default()
             }
-            .with_instructions(instructions.user.clone(), instructions.thread.clone())
+            .with_instructions(instructions.user.clone(), instructions.thread.clone());
+            let loaded = if config.vellux.uses_cc_instructions() {
+                crate::agents_md::apply_vellux_instruction_rules(
+                    config,
+                    loaded,
+                    &mut warnings,
+                )
+            } else {
+                loaded
+            }
             .map(Arc::new);
             let budget = config.project_doc_max_bytes;
             if budget > 0
@@ -152,6 +189,9 @@ impl AgentsMdManager {
                 selections: Some(selections),
                 project_doc_max_bytes: budget,
                 active_project_trust_level,
+                vellux_enabled,
+                vellux_instruction_mode,
+                vellux_memory_mode,
                 loaded: loaded.clone(),
             };
             Ok(loaded)
@@ -178,7 +218,10 @@ impl AgentsMdManager {
         let state = self.state.lock().await;
         (state.cache.selections.as_ref() == Some(&selections)
             && state.cache.active_project_trust_level == config.active_project.trust_level
-            && state.cache.project_doc_max_bytes == config.project_doc_max_bytes)
+            && state.cache.project_doc_max_bytes == config.project_doc_max_bytes
+            && state.cache.vellux_enabled == config.vellux.uses_cc_instructions()
+            && state.cache.vellux_instruction_mode == Some(config.vellux.instruction_files)
+            && state.cache.vellux_memory_mode == Some(config.vellux.memory_mode))
             .then(|| state.cache.loaded.clone().unwrap_or_default())
     }
 

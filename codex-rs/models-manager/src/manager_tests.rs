@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::*;
 use crate::ModelsManagerConfig;
 use crate::cache::FileModelsCache;
@@ -2255,5 +2256,188 @@ async fn catalog_lookup_attributes_a_replaced_snapshot_to_core_memory() {
             ("hit", "core_memory", "foreground"),
             ("miss", "core_memory", "foreground")
         ]
+    );
+}
+
+#[tokio::test]
+async fn stale_and_cross_version_disk_cache_is_used_when_live_fetch_fails() {
+    let home = tempdir().unwrap();
+    let cache = Arc::new(FileModelsCache::new(
+        home.path().join(MODEL_CACHE_FILE),
+        DEFAULT_MODEL_CACHE_TTL,
+    ));
+    let stale_model = remote_model("gpt-fallback-stale", "Fallback Stale", /*priority*/ 0);
+    let entry = ModelsCacheEntry {
+        fetched_at: Utc::now() - chrono::Duration::hours(48),
+        etag: Some("\"old-etag\"".to_string()),
+        client_version: Some("0.100.0".to_string()),
+        identity: Some("test-provider".to_string()),
+        models: vec![stale_model],
+    };
+    cache.store(&entry).await.expect("store stale entry");
+
+    let endpoint = Arc::new(TestModelsEndpoint {
+        uses_codex_backend: true,
+        responses: Mutex::new([Err(CodexErr::RequestTimeout)].into()),
+        ..TestModelsEndpoint::default()
+    });
+    let manager = OpenAiModelsManager::new_with_cache(
+        cache,
+        endpoint.clone(),
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+    );
+
+    let models = manager
+        .list_models(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+    assert_eq!(endpoint.fetch_count(), 1);
+    assert!(
+        models.iter().any(|model| model.model == "gpt-fallback-stale"),
+        "expected stale cross-version disk catalog to be served when live fetch fails"
+    );
+}
+
+#[tokio::test]
+async fn conditional_fetch_revalidates_stale_disk_cache_on_304() {
+    #[derive(Debug)]
+    struct Conditional304Endpoint {
+        observed_if_none_match: Mutex<Option<String>>,
+    }
+
+    impl ModelsEndpointClient for Conditional304Endpoint {
+        fn supports_api_key_models(&self) -> bool {
+            true
+        }
+
+        fn identity(&self) -> Option<String> {
+            Some("test-provider".to_string())
+        }
+
+        fn has_command_auth(&self) -> bool {
+            false
+        }
+
+        fn uses_codex_backend(&self) -> ModelsEndpointFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+
+        fn list_models<'a>(
+            &'a self,
+            _client_version: &'a str,
+            _http_client_factory: HttpClientFactory,
+        ) -> ModelsEndpointFuture<'a, CoreResult<ModelsEndpointResponse>> {
+            Box::pin(async {
+                Err(CodexErr::InvalidRequest(
+                    "unconditional list_models should not be called".to_string(),
+                ))
+            })
+        }
+
+        fn list_models_conditional<'a>(
+            &'a self,
+            _client_version: &'a str,
+            if_none_match: Option<&'a str>,
+            _http_client_factory: HttpClientFactory,
+        ) -> ModelsEndpointFuture<'a, CoreResult<ModelsEndpointFetchResult>> {
+            let observed = if_none_match.map(ToString::to_string);
+            Box::pin(async move {
+                *self.observed_if_none_match.lock().unwrap() = observed;
+                Ok(ModelsEndpointFetchResult::NotModified {
+                    etag: Some("\"etag-v1\"".to_string()),
+                    identity: "test-provider".to_string(),
+                })
+            })
+        }
+    }
+
+    let home = tempdir().unwrap();
+    let cache = Arc::new(FileModelsCache::new(
+        home.path().join(MODEL_CACHE_FILE),
+        DEFAULT_MODEL_CACHE_TTL,
+    ));
+    let client_version = crate::client_version_to_whole();
+    let entry = ModelsCacheEntry {
+        fetched_at: Utc::now() - chrono::Duration::hours(2),
+        etag: Some("\"etag-v1\"".to_string()),
+        client_version: Some(client_version.clone()),
+        identity: Some("test-provider".to_string()),
+        models: vec![remote_model(
+            "gpt-cached-304",
+            "Cached 304",
+            /*priority*/ 0,
+        )],
+    };
+    cache.store(&entry).await.expect("store stale entry");
+
+    let endpoint = Arc::new(Conditional304Endpoint {
+        observed_if_none_match: Mutex::new(None),
+    });
+    let manager = OpenAiModelsManager::new_with_cache(
+        cache.clone(),
+        endpoint.clone(),
+        Some(AuthManager::from_auth_for_testing(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        )),
+    );
+
+    let models = manager
+        .list_models(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+    assert_eq!(
+        endpoint.observed_if_none_match.lock().unwrap().as_deref(),
+        Some("\"etag-v1\"")
+    );
+    assert!(
+        models.iter().any(|model| model.model == "gpt-cached-304"),
+        "expected cached model to be served after 304 Not Modified"
+    );
+    let renewed = cache
+        .load(&client_version)
+        .await
+        .expect("fresh load succeeds")
+        .expect("304 should renew disk TTL");
+    assert_eq!(renewed.etag.as_deref(), Some("\"etag-v1\""));
+}
+
+#[tokio::test]
+async fn access_denied_invalidates_stale_disk_cache_and_does_not_fallback() {
+    let home = tempdir().unwrap();
+    let cache = Arc::new(FileModelsCache::new(
+        home.path().join(MODEL_CACHE_FILE),
+        DEFAULT_MODEL_CACHE_TTL,
+    ));
+    let entry = ModelsCacheEntry {
+        fetched_at: Utc::now() - chrono::Duration::hours(2),
+        etag: Some("\"etag-stale\"".to_string()),
+        client_version: Some("0.100.0".to_string()),
+        identity: Some("test-provider".to_string()),
+        models: vec![remote_model(
+            "gpt-secret-stale",
+            "Secret Stale",
+            /*priority*/ 0,
+        )],
+    };
+    cache.store(&entry).await.expect("store stale entry");
+
+    let endpoint = Arc::new(TestModelsEndpoint {
+        has_command_auth: true,
+        responses: Mutex::new([Err(catalog_http_error(/*status*/ 403))].into()),
+        ..TestModelsEndpoint::default()
+    });
+    let manager = OpenAiModelsManager::new_with_cache(cache.clone(), endpoint, /*auth_manager*/ None)
+        .with_provider_catalog();
+
+    let models = manager
+        .list_models(RefreshStrategy::OnlineIfUncached, DEFAULT_HTTP_CLIENT_FACTORY)
+        .await;
+    assert!(
+        !models.iter().any(|model| model.model == "gpt-secret-stale"),
+        "403 access denial must not serve stale cached models"
+    );
+    assert!(
+        cache.load_fallback().await.expect("load_fallback succeeds").is_none(),
+        "403 access denial should invalidate stale disk cache"
     );
 }

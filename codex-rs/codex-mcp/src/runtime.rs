@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Runtime support for Model Context Protocol (MCP) servers.
 //!
 //! This module contains the thread-owned MCP runtime and data that describes the
@@ -51,6 +52,9 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_rmcp_client::ElicitationResponse;
 use codex_rmcp_client::with_http_headers_helper;
+use rmcp::model::GetPromptRequestParams;
+use rmcp::model::GetPromptResult;
+use rmcp::model::Prompt;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
 use rmcp::model::RequestId;
@@ -1023,6 +1027,29 @@ impl McpRuntime {
     /// client reconnects because callers only inspect tool metadata.
     pub async fn latest_list_all_tools(&self) -> Vec<ToolInfo> {
         self.latest_connections().list_all_tools().await
+    }
+
+    pub async fn latest_list_all_prompts(&self) -> HashMap<McpServerKey, Vec<Prompt>> {
+        self.latest_connections().list_all_prompts().await
+    }
+
+    pub async fn latest_get_prompt(
+        &self,
+        server: &str,
+        environment_id: Option<&str>,
+        params: GetPromptRequestParams,
+    ) -> anyhow::Result<GetPromptResult> {
+        let current = self.current.load_full();
+        let key = current
+            .config
+            .as_ref()
+            .map(|config| {
+                config
+                    .mcp_server_catalog
+                    .resolve_server_key(server, environment_id)
+            })
+            .ok_or_else(|| anyhow::anyhow!("unknown MCP server '{server}'"))?;
+        current.connections.get_prompt(&key, params).await
     }
 
     pub async fn latest_read_resource(

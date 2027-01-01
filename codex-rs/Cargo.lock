@@ -2281,6 +2281,8 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "vellux-core",
+ "vellux-memory",
  "wiremock",
  "zip",
 ]
@@ -2767,6 +2769,8 @@ dependencies = [
  "unicode-segmentation",
  "url",
  "uuid",
+ "vellux-cli",
+ "vellux-memory",
  "vt100",
  "which 8.0.0",
  "windows-sys 0.61.2",
@@ -3003,6 +3007,7 @@ dependencies = [
  "tonic-prost-build",
  "tracing",
  "unicode-general-category",
+ "vellux-core",
  "wildmatch",
  "winapi-util",
  "windows-sys 0.61.2",
@@ -3223,6 +3228,12 @@ dependencies = [
  "tracing-test",
  "url",
  "uuid",
+ "vellux-agents",
+ "vellux-channels",
+ "vellux-core",
+ "vellux-memory",
+ "vellux-rules",
+ "vellux-tools",
  "walkdir",
  "which 8.0.0",
  "whoami 1.6.1",
@@ -3413,6 +3424,7 @@ dependencies = [
  "tracing-subscriber",
  "ts-rs",
  "uuid",
+ "vellux-core",
  "walkdir",
  "wiremock",
  "zstd 0.13.3",
@@ -4273,6 +4285,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "urlencoding",
+ "vellux-core",
  "webbrowser",
  "windows-sys 0.61.2",
  "wiremock",
@@ -4388,6 +4401,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
+ "vellux-memory",
 ]
 
 [[package]]
@@ -4437,6 +4451,7 @@ dependencies = [
  "tokio",
  "tracing",
  "uuid",
+ "vellux-memory",
  "wiremock",
 ]
 
@@ -4599,6 +4614,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "vellux-core",
 ]
 
 [[package]]
@@ -5650,6 +5666,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "vellux-core",
  "vt100",
  "vtparse",
  "webbrowser",
@@ -17538,7 +17555,8 @@ dependencies = [
 [[package]]
 name = "v8"
 version = "152.2.0"
-source = "git+https://github.com/openai-oss-forks/rusty_v8.git?rev=90a65f887a0c0f048f3784afbcb320b373c8a2e0#90a65f887a0c0f048f3784afbcb320b373c8a2e0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a10fe1a92da5c32c7c7f838ce36c0ccfcfd5edf0865b58bdde820aa64cea9888"
 dependencies = [
  "bindgen",
  "bitflags 2.13.1",
@@ -17562,6 +17580,118 @@ name = "vcpkg"
 version = "0.2.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
+
+[[package]]
+name = "vellux-agents"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "pretty_assertions",
+ "serde",
+ "tempfile",
+ "thiserror 2.0.18",
+ "vellux-core",
+ "vellux-memory",
+]
+
+[[package]]
+name = "vellux-channels"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "dirs",
+ "libc",
+ "pretty_assertions",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "vellux-core",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "vellux-cli"
+version = "0.0.0"
+dependencies = [
+ "serde_json",
+ "tempfile",
+ "vellux-core",
+]
+
+[[package]]
+name = "vellux-core"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "dunce",
+ "hex",
+ "pretty_assertions",
+ "schemars 0.8.22",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "uuid",
+]
+
+[[package]]
+name = "vellux-memory"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "dunce",
+ "pretty_assertions",
+ "regex",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.18",
+ "uuid",
+ "vellux-core",
+]
+
+[[package]]
+name = "vellux-rules"
+version = "0.0.0"
+dependencies = [
+ "dunce",
+ "globset",
+ "pretty_assertions",
+ "serde",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.18",
+ "vellux-core",
+]
+
+[[package]]
+name = "vellux-tools"
+version = "0.0.0"
+dependencies = [
+ "chrono",
+ "dns-lookup",
+ "dunce",
+ "globset",
+ "ignore",
+ "pretty_assertions",
+ "regex",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-util",
+ "url",
+ "vellux-core",
+]
 
 [[package]]
 name = "version-compare"

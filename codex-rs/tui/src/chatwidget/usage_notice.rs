@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Quota notices for rolling windows and provider monthly spend.
 //! Sparse turns retain omitted windows. For independent providers they also confirm recovery.
 //! Details target half the composer gap; the shortest notice may use its full width.
@@ -254,6 +255,7 @@ impl ChatWidget {
             && warning
                 .as_ref()
                 .is_none_or(|state| threshold > state.threshold)
+            && !self.config.vellux.suppresses_usage_limit_warnings()
             && !warnings_hidden()
         {
             *warning = Some(SpendWarning {
@@ -277,7 +279,8 @@ impl ChatWidget {
     }
 
     pub(crate) fn usage_notice(&self, width: u16) -> Option<Line<'static>> {
-        if self.has_applicable_backend_banner()
+        if self.config.vellux.suppresses_usage_limit_warnings()
+            || self.has_applicable_backend_banner()
             || self.codex_rate_limit_reached_type.is_some()
             || self.codex_spend_control_reached == Some(true)
         {

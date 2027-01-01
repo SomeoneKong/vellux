@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Projects bounded retained root evidence for worker reviewers.
 //! Retained root instructions stay authoritative while old checkpoints use legacy review.
 //! Selects recent user and assistant evidence together by source order.
@@ -86,6 +87,10 @@ impl ContextManager {
                     {
                         return None;
                     }
+                    let origin = codex_history::UserInputOrigin::from_message(item);
+                    if origin == codex_history::UserInputOrigin::NonUserAutomated {
+                        return None;
+                    }
                     let order = envelope
                         .metadata
                         .as_ref()
@@ -95,7 +100,7 @@ impl ContextManager {
                         order,
                         RetainedUserMessage {
                             phase: None,
-                            origin: codex_history::UserInputOrigin::from_message(item),
+                            origin,
                             turn_id: item.turn_id().unwrap_or_default().to_owned(),
                             message_id: item.id().map(|id| id.as_str().to_owned()),
                             text,
@@ -109,6 +114,9 @@ impl ContextManager {
             .ordered_entries()
             .filter_map(|(order, entry)| match entry {
                 RetainedContextEntry::UserMessage(message) => {
+                    if message.origin == codex_history::UserInputOrigin::NonUserAutomated {
+                        return None;
+                    }
                     let text = if message.text.is_empty() && !message.complete {
                         // Older records may omit a large instruction. Recover that exact
                         // source while it remains available in the parent context.

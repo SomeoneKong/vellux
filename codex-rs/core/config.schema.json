@@ -31,6 +31,24 @@
       },
       "type": "object"
     },
+    "AgentsMode": {
+      "oneOf": [
+        {
+          "description": "Upstream `agent-roles` with CC-style parent/subagent interaction and `<task-notification>` protocol.",
+          "enum": [
+            "cc_protocol"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Upstream native multi-agent behavior.",
+          "enum": [
+            "codex_native"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "AgentsOverviewGrouping": {
       "description": "Last selected grouping in Agent Command Center.",
       "enum": [
@@ -1920,6 +1938,38 @@
       },
       "type": "object"
     },
+    "CrossSessionInboundPolicy": {
+      "oneOf": [
+        {
+          "description": "Auto-deliver verified same-user messages when sender and receiver permission modes match; refuse mismatched or unknown modes with a `refused` receipt and local TUI notice.",
+          "enum": [
+            "auto"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Accept all verified same-user local peer messages regardless of permission mode.",
+          "enum": [
+            "accept"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Decline automatic delivery of inbound cross-session messages, notify the local TUI, and return a `refused` receipt (`reason = \"policy_hold\"`) so the sender knows delivery did not occur.",
+          "enum": [
+            "hold"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Refuse inbound cross-session messages and return a `refused` receipt.",
+          "enum": [
+            "refuse"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "CurrentTimeReminderConfigToml": {
       "additionalProperties": false,
       "properties": {
@@ -3178,6 +3228,45 @@
       },
       "type": "object"
     },
+    "InstructionFilesMode": {
+      "oneOf": [
+        {
+          "description": "Prefer Claude instructions when unconditional ones exist; otherwise fall back to AGENTS.md.",
+          "enum": [
+            "claude-md-or-agents-md"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Load both Claude instructions and AGENTS.md with canonical path and content deduplication.",
+          "enum": [
+            "claude-md-and-agents-md"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Load only Claude instructions; suppress AGENTS.md.",
+          "enum": [
+            "claude-md"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Use upstream AGENTS.md discovery only; skip CLAUDE.md and `.claude/rules/`.",
+          "enum": [
+            "agents-md"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Load only managed/organization instructions; suppress user and project overrides.",
+          "enum": [
+            "managed-only"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "KeybindingsSpec": {
       "anyOf": [
         {
@@ -3529,6 +3618,24 @@
       },
       "type": "object"
     },
+    "MemoryMode": {
+      "oneOf": [
+        {
+          "description": "Project-local `<project_root>/.memory/` Markdown memory (git-committable).",
+          "enum": [
+            "cc_project"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Upstream global `~/.codex/memories/` pipeline.",
+          "enum": [
+            "codex_native"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "MemoryVersion": {
       "enum": [
         "v1",
@@ -3695,6 +3802,11 @@
         "credential_file": {
           "description": "Absolute path to a Google ADC credential file. For GCP, overrides GOOGLE_APPLICATION_CREDENTIALS in the auth command's environment only.",
           "type": "string"
+        },
+        "enable_request_compression": {
+          "default": false,
+          "description": "Whether to compress eligible JSON POST request bodies with `zstd` (`Content-Encoding: zstd`) for this provider.",
+          "type": "boolean"
         },
         "env_http_headers": {
           "additionalProperties": {
@@ -4677,6 +4789,31 @@
         }
       },
       "type": "object"
+    },
+    "PeerInboxScope": {
+      "oneOf": [
+        {
+          "description": "Interoperate with local Claude Code and Vellux sessions via `~/.claude/sessions/` (overridable via `CLAUDE_CONFIG_DIR`) and `/tmp/cc-socks/<pid>.sock`.",
+          "enum": [
+            "claude_compatible"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Isolate peer discovery and socket registration under `<codex_home>/vellux-sessions/`.",
+          "enum": [
+            "vellux_only"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Disable local cross-session UDS inbox listener and peer discovery.",
+          "enum": [
+            "off"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "PermissionProfileToml": {
       "additionalProperties": false,
@@ -5673,6 +5810,24 @@
         }
       ],
       "description": "An explicit default overrides an MCP provider from a lower configuration layer."
+    },
+    "TasksMode": {
+      "oneOf": [
+        {
+          "description": "Shared cross-turn dependency task graph (`TaskCreate`/`TaskUpdate`/`TaskList`/`TaskGet`).",
+          "enum": [
+            "cc_task_graph"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Upstream single-turn `update_plan` progress list.",
+          "enum": [
+            "codex_plan"
+          ],
+          "type": "string"
+        }
+      ]
     },
     "ThreadStoreToml": {
       "oneOf": [
@@ -8434,6 +8589,347 @@
         }
       ]
     },
+    "VelluxChannelsConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_permission_requests": {
+          "default": false,
+          "description": "Reserved opt-in flag for remote permission forwarding over MCP Channels (default `false`; full interactive permission request forwarding is not enabled in v1.0.0).",
+          "type": "boolean"
+        },
+        "allow_unattributed_queue_wakeup": {
+          "default": true,
+          "description": "Allows unattributed upstream `codex queue` items to auto-wake an idle session. Defaults to `true` for seamless compatibility with upstream queue consumers. Even when `true`, unattributed queue items never gain user-authorization provenance.",
+          "type": "boolean"
+        },
+        "allowed_permission_servers": {
+          "default": [],
+          "description": "Explicit allowlist of MCP server names permitted to receive/reply to permission requests.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "cross_session_inbound": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/CrossSessionInboundPolicy"
+            }
+          ],
+          "default": "auto",
+          "description": "Inbound policy for cross-session peer messages (`auto` | `accept` | `hold` | `refuse`)."
+        },
+        "enable_mcp_channels": {
+          "default": true,
+          "description": "Enables MCP channel notification listening, `ChannelBridge`, and `McpPrompt` tools (part of the CC harness layer; controlled separately from local peer inbox).",
+          "type": "boolean"
+        },
+        "messaging_socket_path": {
+          "default": null,
+          "description": "Optional explicit Unix socket / named pipe path override (`--messaging-socket-path`).",
+          "type": "string"
+        },
+        "peer_inbox_scope": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/PeerInboxScope"
+            }
+          ],
+          "default": "claude_compatible",
+          "description": "Local UDS peer inbox interoperability scope (`claude_compatible` | `vellux_only` | `off`)."
+        },
+        "session_name": {
+          "default": null,
+          "description": "Optional initial session display name for cross-session discovery (`--name`).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "VelluxConfig": {
+      "additionalProperties": false,
+      "description": "Top-level `[vellux]` configuration mounted inside `~/.codex/config.toml`.",
+      "properties": {
+        "agents_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/AgentsMode"
+            }
+          ],
+          "default": "cc_protocol",
+          "description": "Subagent orchestration mode: CC-style interaction & notification protocol vs upstream default."
+        },
+        "automation_tools": {
+          "default": true,
+          "description": "Enables background automation and worktree tools (`Monitor`, `TaskOutput`, `TaskStop`, `CronCreate`, `CronList`, `CronDelete`, `EnterWorktree`, `ExitWorktree`).",
+          "type": "boolean"
+        },
+        "cc_harness": {
+          "default": true,
+          "description": "Master switch for the Claude Code-compatible harness layer (aligned with Claude Code `v2.1.353`). Setting `false` disables all CC harness subsystems (workspace tools, automation/worktree tools, `.memory/`, CC task graph, CC subagent protocol, CC rules, Vellux hooks, workflows, and MCP channel tools) while keeping local cross-session peer messaging (`[vellux.channels].peer_inbox_scope`) and gateway/network enhancements active.",
+          "type": "boolean"
+        },
+        "channels": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/VelluxChannelsConfig"
+            }
+          ],
+          "default": {
+            "allow_permission_requests": false,
+            "allow_unattributed_queue_wakeup": true,
+            "allowed_permission_servers": [],
+            "cross_session_inbound": "auto",
+            "enable_mcp_channels": true,
+            "messaging_socket_path": null,
+            "peer_inbox_scope": "claude_compatible",
+            "session_name": null
+          },
+          "description": "Real-time channel and queue wakeup settings."
+        },
+        "enable_code_mode": {
+          "default": true,
+          "description": "Enables the Vellux multi-stage `Workflow` orchestration tool.",
+          "type": "boolean"
+        },
+        "enable_local_models": {
+          "default": true,
+          "description": "Reserved configuration field for future local-model provider integration (not yet wired in v1.0.0; upstream local OSS model providers remain controlled by Codex native config).",
+          "type": "boolean"
+        },
+        "enabled": {
+          "default": true,
+          "description": "Global switch for `[vellux]` runtime extensions (disables CC harness, local peer messaging, headless controls, extra MCP overrides, and config-level upstream version override). Provider-level network options (`enable_request_compression`, ETag caching), `VELLUX_CLIENT_VERSION`, CLI arg preprocessing, and disabled self-update operate independently.",
+          "type": "boolean"
+        },
+        "headless": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/VelluxHeadlessConfig"
+            }
+          ],
+          "default": {
+            "allowed_tools": [],
+            "append_system_prompt": null,
+            "disallowed_tools": [],
+            "fallback_models": [],
+            "max_budget_usd": null,
+            "max_tokens": null,
+            "max_turns": null,
+            "tools": []
+          },
+          "description": "Headless (`vellux -p`) budget, fallback model, and tool filter settings."
+        },
+        "hooks": {
+          "default": true,
+          "description": "Enables Vellux lifecycle hook dispatch (`hooks.json` and `.claude/settings.json`).",
+          "type": "boolean"
+        },
+        "instruction_files": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/InstructionFilesMode"
+            }
+          ],
+          "default": "claude-md-or-agents-md",
+          "description": "Unified instruction discovery mode across global, thread, and repository sources."
+        },
+        "mcp": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/VelluxMcpConfig"
+            }
+          ],
+          "default": {
+            "extra_config": null,
+            "strict_config": false
+          },
+          "description": "MCP extensions (`--mcp-config`, `--strict-mcp-config`) settings."
+        },
+        "memory": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/VelluxMemoryConfig"
+            }
+          ],
+          "default": {
+            "consolidation_min_hours": 24,
+            "consolidation_min_sessions": 5,
+            "max_index_bytes": 25600,
+            "max_index_lines": 200,
+            "max_prefetch_topic_bytes": 4096,
+            "max_prefetch_topics": 5,
+            "max_session_memory_bytes": 61440,
+            "prefetch_timeout_ms": 3000
+          },
+          "description": "Project `.memory/` limits and consolidation thresholds."
+        },
+        "memory_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/MemoryMode"
+            }
+          ],
+          "default": "cc_project",
+          "description": "Memory subsystem mode: local git-committable `.memory/` vs upstream `~/.codex/memories/`."
+        },
+        "suppress_usage_limit_warnings": {
+          "default": false,
+          "description": "Suppresses upstream rate-limit and spend-limit warning notices and model-switch nudges in the TUI (useful when routing through custom OpenAI-compatible gateways). Defaults to `false`.",
+          "type": "boolean"
+        },
+        "tasks_mode": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TasksMode"
+            }
+          ],
+          "default": "cc_task_graph",
+          "description": "Task tracking mode: CC shared dependency task graph vs upstream single-turn `update_plan`."
+        },
+        "upstream_client_version": {
+          "default": null,
+          "description": "Optional process-wide override for the Codex-compatible client version reported to upstream OpenAI and OpenAI-compatible gateways (`/v1/models?client_version=...`, `User-Agent`). Defaults to the built-in Codex baseline version (`vellux_core::CODEX_COMPAT_VERSION`).",
+          "type": "string"
+        },
+        "workspace_tools": {
+          "default": true,
+          "description": "Enables CC-style workspace and context tools (`Read`, `Edit`, `Write`, `Grep`, `Glob`, `WebFetch`, `SkillRun`, `RewindPreview`, `RewindApply`, `ContextStatus`, `ReadPersistedOutput`) and automatic large tool-output disk spilling.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "VelluxHeadlessConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_tools": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "append_system_prompt": {
+          "default": null,
+          "description": "Optional additional instructions appended to existing `developer_instructions` (`--append-system-prompt`).",
+          "type": "string"
+        },
+        "disallowed_tools": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "fallback_models": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "max_budget_usd": {
+          "default": null,
+          "description": "Decimal USD budget string (e.g. `\"2.50\"`), avoiding floating-point drift in config equality.",
+          "type": "string"
+        },
+        "max_tokens": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_turns": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "tools": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "VelluxMcpConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "extra_config": {
+          "default": null,
+          "type": "string"
+        },
+        "strict_config": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "VelluxMemoryConfig": {
+      "additionalProperties": false,
+      "properties": {
+        "consolidation_min_hours": {
+          "default": 24,
+          "description": "Reserved for future automatic consolidation hour threshold (not yet wired in v1.0.0).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "consolidation_min_sessions": {
+          "default": 5,
+          "description": "Reserved for future automatic consolidation session threshold (not yet wired in v1.0.0).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_index_bytes": {
+          "default": 25600,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_index_lines": {
+          "default": 200,
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_prefetch_topic_bytes": {
+          "default": 4096,
+          "description": "Reserved for future per-topic prefetch byte cap (not yet wired in v1.0.0).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_prefetch_topics": {
+          "default": 5,
+          "description": "Reserved for future topic prefetch cap (not yet wired in v1.0.0).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "max_session_memory_bytes": {
+          "default": 61440,
+          "description": "Reserved for future session working-memory byte cap (not yet wired in v1.0.0).",
+          "format": "uint",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "prefetch_timeout_ms": {
+          "default": 3000,
+          "description": "Reserved for future topic prefetch timeout control (not yet wired in v1.0.0).",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
     "Verbosity": {
       "description": "Controls output length/detail on GPT-5 models via the Responses API. Serialized with lowercase values to match the OpenAI API.",
       "enum": [
@@ -10037,6 +10533,63 @@
         }
       ],
       "description": "Collection of settings that are specific to the TUI."
+    },
+    "vellux": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/VelluxConfig"
+        }
+      ],
+      "default": {
+        "agents_mode": "cc_protocol",
+        "automation_tools": true,
+        "cc_harness": true,
+        "channels": {
+          "allow_permission_requests": false,
+          "allow_unattributed_queue_wakeup": true,
+          "allowed_permission_servers": [],
+          "cross_session_inbound": "auto",
+          "enable_mcp_channels": true,
+          "messaging_socket_path": null,
+          "peer_inbox_scope": "claude_compatible",
+          "session_name": null
+        },
+        "enable_code_mode": true,
+        "enable_local_models": true,
+        "enabled": true,
+        "headless": {
+          "allowed_tools": [],
+          "append_system_prompt": null,
+          "disallowed_tools": [],
+          "fallback_models": [],
+          "max_budget_usd": null,
+          "max_tokens": null,
+          "max_turns": null,
+          "tools": []
+        },
+        "hooks": true,
+        "instruction_files": "claude-md-or-agents-md",
+        "mcp": {
+          "extra_config": null,
+          "strict_config": false
+        },
+        "memory": {
+          "consolidation_min_hours": 24,
+          "consolidation_min_sessions": 5,
+          "max_index_bytes": 25600,
+          "max_index_lines": 200,
+          "max_prefetch_topic_bytes": 4096,
+          "max_prefetch_topics": 5,
+          "max_session_memory_bytes": 61440,
+          "prefetch_timeout_ms": 3000
+        },
+        "memory_mode": "cc_project",
+        "suppress_usage_limit_warnings": false,
+        "tasks_mode": "cc_task_graph",
+        "upstream_client_version": null,
+        "workspace_tools": true
+      },
+      "description": "Vellux compatibility and workflow extension settings (`[vellux]`)."
     },
     "web_search": {
       "allOf": [

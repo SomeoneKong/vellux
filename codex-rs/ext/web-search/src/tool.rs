@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::sync::Arc;
 
 use codex_api::ReqwestTransport;
@@ -22,6 +23,7 @@ use codex_extension_items::web_search::WebSearchAction;
 use codex_extension_items::web_search::WebSearchItem;
 use codex_http_client::ClientRouteClass;
 use codex_http_client::HttpClientFactory;
+use codex_http_client::RequestCompression;
 use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::add_originator_header;
 use codex_login::default_client::create_client_for_route_async;
@@ -139,7 +141,13 @@ impl WebSearchTool {
             .await
         }
         .map_err(|err| FunctionCallError::RespondToModel(search_error_message(err)))?;
-        let client = SearchClient::new(transport, setup.api_provider, setup.api_auth);
+        let compression = if self.provider.info().enable_request_compression {
+            RequestCompression::Zstd
+        } else {
+            RequestCompression::None
+        };
+        let client = SearchClient::new(transport, setup.api_provider, setup.api_auth)
+            .with_compression(compression);
         let request = SearchRequest {
             id: self.session_id.clone(),
             model: call.model.clone(),

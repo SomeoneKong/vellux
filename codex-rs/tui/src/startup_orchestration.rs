@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Orchestrates startup while the provisional composer owns terminal input.
 //!
 //! Lightweight validation runs before acquiring the terminal. Once the draft is visible, slow
@@ -123,6 +124,14 @@ pub(super) async fn run_main_inner(
     #[cfg(not(windows))]
     let elevated_warning: Option<&str> = None;
     let strict_config = cli.strict_config;
+    if let Some(raw_name) = cli.name.as_deref()
+        && crate::chatwidget::normalize_thread_name(raw_name).is_none()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--name must not be empty",
+        ));
+    }
     if cli.shared.worktree {
         if explicit_remote_endpoint.is_some() {
             return Err(std::io::Error::other(
@@ -822,10 +831,13 @@ pub(super) async fn run_main_inner(
                     daemon_telemetry::record_start(&config, analytics_enabled, &result).await;
                 }
                 match result.map_err(|err| err.error) {
-                    Ok(output) => Ok(Some(output)),
+                    Ok(output) => Ok(Ok(output)),
                     #[cfg(windows)]
                     Err(err) if err.is::<codex_app_server_daemon::DetachedLaunchRestricted>() => {
-                        Ok(None)
+                        Ok(Err("this Windows launcher"))
+                    }
+                    Err(err) if err.is::<codex_app_server_daemon::MissingLocalPackage>() => {
+                        Ok(Err("standalone installation without daemon package"))
                     }
                     Err(err) => Err(std::io::Error::other(format!(
                         "{err:#}\n{}",
@@ -834,18 +846,23 @@ pub(super) async fn run_main_inner(
                 }
             })
             .await??;
-        if let Some(output) = output {
-            managed_daemon = output.backend.is_some();
-            app_server_target = AppServerTarget::LocalDaemon {
-                endpoint: RemoteAppServerEndpoint::UnixSocket {
-                    socket_path: AbsolutePathBuf::from_absolute_path_checked(&output.socket_path)?,
-                },
-                allow_embedded_fallback: false,
-            };
-            daemon_start = Some(Ok(output));
-        } else {
-            app_server_target = AppServerTarget::Embedded;
-            daemon_exclusion = Some("this Windows launcher");
+        match output {
+            Ok(output) => {
+                managed_daemon = output.backend.is_some();
+                app_server_target = AppServerTarget::LocalDaemon {
+                    endpoint: RemoteAppServerEndpoint::UnixSocket {
+                        socket_path: AbsolutePathBuf::from_absolute_path_checked(
+                            &output.socket_path,
+                        )?,
+                    },
+                    allow_embedded_fallback: false,
+                };
+                daemon_start = Some(Ok(output));
+            }
+            Err(reason) => {
+                app_server_target = AppServerTarget::Embedded;
+                daemon_exclusion = Some(reason);
+            }
         }
     }
     let launch_cwd = overrides

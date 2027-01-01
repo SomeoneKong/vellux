@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::mcp_refresh::McpRefreshInvalidationGuard;
 use super::mcp_refresh::McpRefreshPermit;
 use super::mcp_runtime::McpDesiredState;
@@ -920,6 +921,10 @@ impl Session {
         turn_context
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
+        let _peer_wait = crate::tools::handlers::vellux_tools::enter_peer_inbox_waiting(
+            self,
+            "input needed",
+        );
         self.send_event(turn_context, event).await;
         if let Some(plugin_install_telemetry) = plugin_install_telemetry {
             turn_context

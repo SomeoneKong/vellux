@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Verifies that the agent retries when the SSE stream terminates before
 //! delivering a `response.completed` event.
 
@@ -71,6 +72,7 @@ async fn retries_on_early_close() {
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,

@@ -1,3 +1,4 @@
+# Modified by Vellux (https://github.com/SomeoneKong/vellux)
 [package]
 name = "codex-app-server"
 version.workspace = true
@@ -98,6 +99,8 @@ codex-rollout = { workspace = true }
 codex-sandboxing = { workspace = true }
 codex-state = { workspace = true }
 codex-thread-store = { workspace = true }
+vellux-core = { workspace = true }
+vellux-memory = { workspace = true }
 codex-tools = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-audio = { workspace = true }

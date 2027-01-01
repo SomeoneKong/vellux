@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::legacy_core::config::Config;
 use crate::line_truncation::line_width;
 use crate::session_state::ConfirmedPermissions;
@@ -760,7 +761,7 @@ impl StatusReport {
                     (None, None) => "ChatGPT".to_string(),
                 },
                 StatusAccountDisplay::ApiKey => {
-                    "API key configured (run codex login to use ChatGPT)".to_string()
+                    "API key configured (run vellux login to use ChatGPT)".to_string()
                 }
             });
 

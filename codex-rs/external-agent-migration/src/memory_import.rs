@@ -1,5 +1,7 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::ExternalMemoryFile;
 use crate::discover_external_memory_files;
+use crate::discover_external_memory_files_without_sessions;
 use codex_memories_write::MemoryWorkspaceLock;
 use codex_protocol::MemoryVersion;
 use codex_rollout::StateDbHandle;
@@ -60,6 +62,7 @@ pub(super) async fn import(
     state_db: Option<&StateDbHandle>,
     selection: MemoryVersion,
     selected_memory: &[String],
+    allow_session_scan: bool,
 ) -> io::Result<MemoryImportOutcome> {
     let selected_memory = selected_memory.iter().cloned().collect::<BTreeSet<_>>();
     if selected_memory.is_empty() {
@@ -85,7 +88,11 @@ pub(super) async fn import(
             "memory import requires the Codex state database",
         )
     })?;
-    let memory_files = discover_external_memory_files(external_agent_home)?;
+    let memory_files = if allow_session_scan {
+        discover_external_memory_files(external_agent_home)?
+    } else {
+        discover_external_memory_files_without_sessions(external_agent_home)?
+    };
     let versions = memory_versions(codex_home, selection)?;
     // Acquire every destination before changing either namespace. A busy v2
     // consolidation must not leave a partially imported v1 workspace.

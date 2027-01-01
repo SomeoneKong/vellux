@@ -1,0 +1,25 @@
+[package]
+name = "vellux-rules"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vellux_rules"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+dunce = { workspace = true }
+globset = { workspace = true }
+serde = { workspace = true, features = ["derive"] }
+serde_yaml = { workspace = true }
+thiserror = { workspace = true }
+vellux-core = { workspace = true }
+
+[dev-dependencies]
+pretty_assertions = { workspace = true }
+tempfile = { workspace = true }

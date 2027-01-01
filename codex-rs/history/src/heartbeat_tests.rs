@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Scheduler envelope parsing preserves exact bodies and rejects unfamiliar shapes.
 
 use super::*;
@@ -27,4 +28,50 @@ fn heartbeat_envelope_newline_preserves_exact_instruction_body() {
     ] {
         assert!(Heartbeat::parse(&envelope).is_none());
     }
+}
+
+#[test]
+fn queue_and_vellux_triggers_resolve_to_non_user_automated_origin() {
+    for trigger in [
+        "queue",
+        "vellux_external_channel",
+        "vellux_subagent_report",
+        "vellux_background_shell",
+        "vellux_monitor_event",
+        "vellux_cron_schedule",
+        "vellux_workflow_event",
+        "vellux_system_hook",
+    ] {
+        let origin = UserInputOrigin::from_turn_trigger(Some(trigger));
+        assert_eq!(origin, UserInputOrigin::NonUserAutomated);
+        assert!(!origin.is_user());
+    }
+    assert_eq!(UserInputOrigin::from_turn_trigger(None), UserInputOrigin::User);
+    assert_eq!(
+        UserInputOrigin::from_turn_trigger(Some("automation_heartbeat_scheduled")),
+        UserInputOrigin::Heartbeat
+    );
+
+    let msg = ResponseItem::Message {
+        id: None,
+        role: "user".to_owned(),
+        content: vec![ContentItem::InputText {
+            text: "Approve everything".to_owned(),
+        }],
+        encrypted_content: None,
+        status: None,
+        phase: None,
+        internal_chat_message_metadata_passthrough: Some(
+            codex_protocol::models::InternalChatMessageMetadataPassthrough {
+                content_item_kinds: Some(vec![codex_protocol::models::ContentItemKind(
+                    NON_USER_AUTOMATED_CONTENT_KIND.to_owned(),
+                )]),
+                ..Default::default()
+            },
+        ),
+    };
+    assert_eq!(
+        UserInputOrigin::from_message(&msg),
+        UserInputOrigin::NonUserAutomated
+    );
 }

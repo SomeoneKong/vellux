@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Execute noninteractive turns via an external app server or native Cloud connection.
 
 use super::*;
@@ -61,10 +62,18 @@ pub(super) async fn run(cli: Cli, endpoint: RemoteAppServerEndpoint) -> anyhow::
     }
     // Match local exec precedence: --model wins over -c model=... .
     let model = cli.model.clone().or(model);
+    let initial_name = match cli.name.clone() {
+        Some(raw) => Some(
+            codex_core::util::normalize_thread_name(&raw)
+                .ok_or_else(|| anyhow::anyhow!("--name must not be empty"))?,
+        ),
+        None => None,
+    };
     let turn = prepare(
         cli.command,
         cli.prompt,
         Vec::new(),
+        initial_name,
         cli.color,
         cli.last_message_file,
         cli.json,
@@ -150,6 +159,7 @@ pub(super) async fn run_cloud(
 
 pub(super) struct PreparedTurn {
     session_id: Option<String>,
+    initial_name: Option<String>,
     input: Vec<codex_app_server_protocol::UserInput>,
     processor: Box<dyn EventProcessor>,
     bound_output: Option<codex_exec_server::BoundOutput>,
@@ -159,6 +169,7 @@ pub(super) fn prepare(
     command: Option<ExecCommand>,
     prompt: Option<String>,
     mut images: Vec<PathBuf>,
+    initial_name: Option<String>,
     color: cli::Color,
     last_message_file: Option<PathBuf>,
     json: bool,
@@ -224,6 +235,7 @@ pub(super) fn prepare(
     };
     Ok(PreparedTurn {
         session_id,
+        initial_name,
         input,
         processor,
         bound_output,
@@ -239,6 +251,7 @@ async fn run_turn(
 ) -> anyhow::Result<()> {
     let PreparedTurn {
         session_id,
+        initial_name,
         input,
         mut processor,
         bound_output,
@@ -280,6 +293,17 @@ async fn run_turn(
                     .await?
             }
         };
+        if let Some(name) = initial_name {
+            let _: ThreadSetNameResponse = client
+                .request_typed(ClientRequest::ThreadSetName {
+                    request_id: ids.next(),
+                    params: ThreadSetNameParams {
+                        thread_id: started.thread.id.clone(),
+                        name,
+                    },
+                })
+                .await?;
+        }
         (
             started.thread,
             started.approval_policy,
@@ -344,8 +368,14 @@ async fn run_turn(
             thread_id: thread.id,
             turn_id: response.turn.id,
             pending_review: None,
+            is_review: false,
+            output_schema: None,
             ephemeral: thread.ephemeral,
             history_mode: thread.history_mode,
+            vellux_enabled: false,
+            headless_cfg: Default::default(),
+            prevalidated_budget: None,
+            model_name: "gpt-5".to_string(),
         },
         processor,
         bound_output,

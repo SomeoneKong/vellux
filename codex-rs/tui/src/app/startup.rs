@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Startup bootstrap, draft handoff, and protected-input orchestration for the TUI app.
 //!
 //! Owns the main app run loop from app-server bootstrap through terminal shutdown. Startup input
@@ -35,6 +36,7 @@ fn spawn_startup_thread_start(
     app_event_tx: AppEventSender,
     worktree: Option<crate::ManagedTuiWorktree>,
     preference_context: backend_selection::BackendPreferenceContext,
+    initial_name: Option<String>,
 ) {
     let backend_id = app_server.backend_id();
     let request_handle = app_server.request_handle();
@@ -54,7 +56,8 @@ fn spawn_startup_thread_start(
                 codex_app_server_client::EnvironmentSelection::Saved(env.id.clone()),
             );
         }
-        let result = crate::app_server_session::start_thread_with_request_handle(
+        let rename_handle = request_handle.clone();
+        let mut result = crate::app_server_session::start_thread_with_request_handle(
             request_handle,
             &local_settings,
             config,
@@ -70,6 +73,33 @@ fn spawn_startup_thread_start(
             }
             Ok(started)
         });
+        if let Ok(started) = &mut result
+            && let Some(name) = initial_name
+        {
+            let request_id = codex_app_server_protocol::RequestId::String(format!(
+                "startup-thread-set-name-{}",
+                uuid::Uuid::new_v4()
+            ));
+            match rename_handle
+                .request_typed::<codex_app_server_protocol::ThreadSetNameResponse>(
+                    codex_app_server_protocol::ClientRequest::ThreadSetName {
+                        request_id,
+                        params: codex_app_server_protocol::ThreadSetNameParams {
+                            thread_id: started.session.thread_id.to_string(),
+                            name: name.clone(),
+                        },
+                    },
+                )
+                .await
+            {
+                Ok(_) => {
+                    started.session.thread_name = Some(name);
+                }
+                Err(err) => {
+                    tracing::warn!(%err, "failed to apply initial --name to new session");
+                }
+            }
+        }
         app_event_tx.send(AppEvent::StartupThreadStarted {
             backend_id,
             result,
@@ -440,6 +470,7 @@ impl App {
         cloud_config_bundle: CloudConfigBundleLoader,
         initial_prompt: Option<String>,
         initial_images: Vec<PathBuf>,
+        initial_name: Option<String>,
         session_selection: SessionSelection,
         initial_permission_config: Option<Box<Config>>,
         feedback: codex_feedback::CodexFeedback,
@@ -936,6 +967,7 @@ impl App {
                         app_event_tx.clone(),
                         managed_worktree.clone(),
                         backend_preference_context.clone(),
+                        initial_name.clone(),
                     );
                     // A replacement daemon owns its defaults. Retry only explicit choices.
                     if !launch_choices.accepted_model_migration {
@@ -1256,14 +1288,14 @@ impl App {
                     },
                 )
                 .await;
-                let forked = match startup_try!(forked) {
+                let mut forked = match startup_try!(forked) {
                     SessionStartOutcome::Started(started) => Some(*started),
                     SessionStartOutcome::CommandCenter => None,
                     SessionStartOutcome::Exit => {
                         return Ok(cancel_startup_sessions(app_server, &mut other_backends).await);
                     }
                 };
-                if let Some(forked) = &forked {
+                if let Some(forked) = forked.as_mut() {
                     if let Some(worktree) = managed_worktree.as_ref()
                         && let Err(err) = worktree.bind(forked.session.thread_id)
                     {
@@ -1272,6 +1304,19 @@ impl App {
                     }
                     if config.model_reasoning_effort.is_none() {
                         config.model_reasoning_effort = forked.session.reasoning_effort.clone();
+                    }
+                    if let Some(name) = initial_name.clone() {
+                        match app_server
+                            .thread_set_name(forked.session.thread_id, name.clone())
+                            .await
+                        {
+                            Ok(()) => {
+                                forked.session.thread_name = Some(name);
+                            }
+                            Err(err) => {
+                                tracing::warn!(%err, "failed to apply initial --name to forked session");
+                            }
+                        }
                     }
                 }
                 let init = crate::chatwidget::ChatWidgetInit {
@@ -2393,6 +2438,7 @@ See the Codex keymap documentation for supported actions and examples."
                                         app.app_event_tx.clone(),
                                         managed_worktree.clone(),
                                         app.backend_preference_context.clone(),
+                                        initial_name.clone(),
                                     );
                                 }
                             }

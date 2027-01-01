@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Delivers completion activity and errors. V2 also forwards successful results.
 //!
 //! Sessions capture terminal state; the controller owns routing and queue-only delivery.
@@ -94,9 +95,21 @@ impl LocalAgentControl {
             }
         }
 
+        let use_cc_protocol = if let Some(manager) = self.runtime.manager.upgrade() {
+            match manager.get_thread(parent_thread_id).await {
+                Ok(thread) => thread.config().await.vellux.uses_cc_agent_protocol(),
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
         let message = match (&status, outcome.error_info) {
-            // V3 workers report successful results themselves.
-            (AgentStatus::Completed(_), _) if version == MultiAgentVersion::V3 => return,
+            // In native mode, V3 workers report successful results themselves.
+            // In Vellux cc_protocol mode, all agent versions emit a unified terminal notification.
+            (AgentStatus::Completed(_), _) if version == MultiAgentVersion::V3 && !use_cc_protocol => {
+                return;
+            }
             (AgentStatus::Errored(error), Some(CodexErrorInfo::TooManyDenials)) => {
                 Some(format_guardian_interruption_message(
                     parent_agent_path.clone(),
@@ -113,13 +126,36 @@ impl LocalAgentControl {
         let Some(message) = message else {
             return;
         };
-        let trace_message = trace.is_enabled().then(|| message.clone());
+        let rendered_message = if use_cc_protocol {
+            let delivery_id = vellux_core::derive_delivery_id(
+                &parent_thread_id.to_string(),
+                child_agent_path.as_str(),
+                outcome.turn_id.as_str(),
+                1,
+            );
+            let status_label = match &status {
+                AgentStatus::Completed(_) => "completed",
+                AgentStatus::Errored(_) => "failed",
+                AgentStatus::Shutdown => "killed",
+                _ => "completed",
+            };
+            format!(
+                "<task-notification>\n  <task-id>{}</task-id>\n  <delivery-id>{}</delivery-id>\n  <status>{}</status>\n  <summary>{}</summary>\n</task-notification>",
+                child_agent_path.as_str(),
+                delivery_id,
+                status_label,
+                message,
+            )
+        } else {
+            message
+        };
+        let trace_message = trace.is_enabled().then(|| rendered_message.clone());
         let mut communication = InterAgentCommunication::new(
             child_agent_path.clone(),
             parent_agent_path,
             Vec::new(),
-            message,
-            /*trigger_turn*/ false,
+            rendered_message,
+            /*trigger_turn*/ use_cc_protocol,
         );
         communication.id = Some(ResponseItemId::with_suffix("amsg", uuid::Uuid::now_v7()));
         let mut context =

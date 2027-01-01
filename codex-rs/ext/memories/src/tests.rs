@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::path::Path;
 use std::sync::Arc;
 
@@ -63,6 +64,10 @@ fn tools_are_not_contributed_when_disabled() {
     thread_store.insert(MemoriesExtensionConfig {
         version: codex_protocol::MemoryVersion::V1,
         enabled: false,
+        project_memory_enabled: false,
+        project_cwd: test_path_buf("/tmp/workspace").abs(),
+        max_index_lines: 200,
+        max_index_bytes: 25_600,
         dedicated_tools: true,
         codex_home: test_path_buf("/tmp/codex-home").abs(),
     });
@@ -81,6 +86,10 @@ fn tools_are_not_contributed_when_dedicated_tools_disabled() {
     thread_store.insert(MemoriesExtensionConfig {
         version: codex_protocol::MemoryVersion::V1,
         enabled: true,
+        project_memory_enabled: false,
+        project_cwd: test_path_buf("/tmp/workspace").abs(),
+        max_index_lines: 200,
+        max_index_bytes: 25_600,
         dedicated_tools: false,
         codex_home: test_path_buf("/tmp/codex-home").abs(),
     });
@@ -99,6 +108,10 @@ fn tools_are_contributed_when_enabled_with_dedicated_tools() {
     thread_store.insert(MemoriesExtensionConfig {
         version: codex_protocol::MemoryVersion::V1,
         enabled: true,
+        project_memory_enabled: false,
+        project_cwd: test_path_buf("/tmp/workspace").abs(),
+        max_index_lines: 200,
+        max_index_bytes: 25_600,
         dedicated_tools: true,
         codex_home: test_path_buf("/tmp/codex-home").abs(),
     });
@@ -129,6 +142,10 @@ fn install_registers_dedicated_tool_contributor() {
     thread_store.insert(MemoriesExtensionConfig {
         version: codex_protocol::MemoryVersion::V1,
         enabled: true,
+        project_memory_enabled: false,
+        project_cwd: test_path_buf("/tmp/workspace").abs(),
+        max_index_lines: 200,
+        max_index_bytes: 25_600,
         dedicated_tools: true,
         codex_home: test_path_buf("/tmp/codex-home").abs(),
     });
@@ -190,6 +207,10 @@ async fn prompt_contribution_uses_memory_summary_when_enabled() {
     thread_store.insert(MemoriesExtensionConfig {
         version: codex_protocol::MemoryVersion::V1,
         enabled: true,
+        project_memory_enabled: false,
+        project_cwd: tempdir.path().abs(),
+        max_index_lines: 200,
+        max_index_bytes: 25_600,
         dedicated_tools: false,
         codex_home: tempdir.path().abs(),
     });

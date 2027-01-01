@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 pub(crate) mod api_bridge;
 pub(crate) mod auth;
 pub(crate) mod common;
@@ -70,6 +71,7 @@ pub use crate::endpoint::ImageRequestError;
 pub use crate::endpoint::ImagesClient;
 pub use crate::endpoint::MemoriesClient;
 pub use crate::endpoint::ModelsClient;
+pub use crate::endpoint::ModelsListResult;
 pub use crate::endpoint::RealtimeCallClient;
 pub use crate::endpoint::RealtimeCallResponse;
 pub use crate::endpoint::RealtimeContextAppendChannel;

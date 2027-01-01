@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Shared command-line flags used by both interactive and non-interactive Codex entry points.
 
 use crate::CliConfigOverrides;
@@ -78,6 +79,10 @@ pub struct SharedCliOptions {
     /// Additional directories that should be writable alongside the primary workspace.
     #[arg(long = "add-dir", value_name = "DIR", value_hint = clap::ValueHint::DirPath)]
     pub add_dir: Vec<PathBuf>,
+
+    /// Set the initial session name when starting a new session.
+    #[arg(long = "name", short = 'n', value_name = "NAME")]
+    pub name: Option<String>,
 }
 
 impl SharedCliOptions {
@@ -115,6 +120,7 @@ impl SharedCliOptions {
             cwd,
             worktree,
             add_dir,
+            name,
         } = self;
         let Self {
             override_usage: _,
@@ -130,6 +136,7 @@ impl SharedCliOptions {
             cwd: root_cwd,
             worktree: root_worktree,
             add_dir: root_add_dir,
+            name: root_name,
         } = root;
 
         if model.is_none() {
@@ -167,6 +174,9 @@ impl SharedCliOptions {
             merged_add_dir.append(add_dir);
             *add_dir = merged_add_dir;
         }
+        if name.is_none() {
+            name.clone_from(root_name);
+        }
     }
 
     pub fn apply_subcommand_overrides(&mut self, subcommand: Self) {
@@ -187,6 +197,7 @@ impl SharedCliOptions {
             cwd,
             worktree,
             add_dir,
+            name,
         } = subcommand;
 
         if let Some(model) = model {
@@ -219,6 +230,9 @@ impl SharedCliOptions {
         }
         if !add_dir.is_empty() {
             self.add_dir.extend(add_dir);
+        }
+        if let Some(name) = name {
+            self.name = Some(name);
         }
     }
 }

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Startup boundary coverage for server defaults and connection ownership.
 
 use super::*;
@@ -51,6 +52,7 @@ pub(super) async fn run_startup_for_test(
         CloudConfigBundleLoader::default(),
         initial_prompt,
         Vec::new(),
+        /*initial_name*/ None,
         selection,
         /*initial_permission_config*/ None,
         codex_feedback::CodexFeedback::new(),

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::McpServerConnection;
 use crate::CODEX_APPS_MCP_SERVER_NAME;
 use crate::McpRuntime;
@@ -14,9 +15,12 @@ use anyhow::Context;
 use anyhow::Result;
 use anyhow::anyhow;
 use codex_rmcp_client::McpRequestTrace;
+use rmcp::model::GetPromptRequestParams;
+use rmcp::model::GetPromptResult;
 use rmcp::model::ListResourceTemplatesResult;
 use rmcp::model::ListResourcesResult;
 use rmcp::model::PaginatedRequestParams;
+use rmcp::model::Prompt;
 use rmcp::model::ReadResourceRequestParams;
 use rmcp::model::ReadResourceResult;
 use rmcp::model::Resource;
@@ -186,6 +190,59 @@ impl McpConnectionSet {
             .read_resource(params, timeout)
             .await
             .with_context(|| format!("resources/read failed for `{server}` ({uri})"))
+    }
+
+    /// Returns prompts from all currently ready MCP servers.
+    pub async fn list_all_prompts(&self) -> HashMap<McpServerKey, Vec<Prompt>> {
+        let mut join_set = JoinSet::new();
+        for (server_name, view) in &self.servers {
+            let server_name = server_name.to_owned();
+            let Ok(client) = view.connection.client().await else {
+                continue;
+            };
+            let timeout = view.tool_timeout;
+            let task = async move {
+                let prompts = collect_paginated("prompts/list", timeout, |params| {
+                    let client = client.clone();
+                    async move {
+                        let response = client.list_prompts(params, timeout).await?;
+                        Ok((response.prompts, response.next_cursor))
+                    }
+                })
+                .await;
+                (server_name, prompts)
+            };
+            join_set.spawn(McpRequestTrace::current().scope(task));
+        }
+
+        let mut prompts = HashMap::new();
+        while let Some(result) = join_set.join_next().await {
+            match result {
+                Ok((server_name, Ok(server_prompts))) => {
+                    prompts.insert(server_name, server_prompts);
+                }
+                Ok((server_name, Err(error))) => {
+                    warn!("Failed to list prompts for MCP server '{server_name}': {error:#}");
+                }
+                Err(error) => {
+                    warn!("Task panic when listing prompts for MCP server: {error:#}");
+                }
+            }
+        }
+        prompts
+    }
+
+    pub async fn get_prompt(
+        &self,
+        server: &McpServerKey,
+        params: GetPromptRequestParams,
+    ) -> Result<GetPromptResult> {
+        let (managed, timeout) = self.client(server).await?;
+        let name = params.name.clone();
+        managed
+            .get_prompt(params, timeout)
+            .await
+            .with_context(|| format!("prompts/get failed for `{server}` ({name})"))
     }
 
     pub(crate) fn server_environment_id(&self, server: &McpServerKey) -> Option<&str> {

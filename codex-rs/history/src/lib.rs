@@ -1,8 +1,10 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Model-history and persisted-rollout domain types.
 
 mod heartbeat;
 pub use heartbeat::HEARTBEAT_CONTENT_KIND;
 pub use heartbeat::Heartbeat;
+pub use heartbeat::NON_USER_AUTOMATED_CONTENT_KIND;
 pub use heartbeat::UserInputOrigin;
 
 mod compaction_resume_metadata;

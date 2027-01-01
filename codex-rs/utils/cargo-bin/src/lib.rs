@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::ffi::OsString;
 use std::io;
 use std::path::Path;
@@ -42,6 +43,15 @@ pub enum CargoBinError {
 /// This helper allows callers to transparently support both.
 #[allow(deprecated)]
 pub fn cargo_bin(name: &str) -> Result<PathBuf, CargoBinError> {
+    match cargo_bin_exact(name) {
+        Ok(path) => Ok(path),
+        Err(err) if name == "codex" => cargo_bin_exact("vellux").or(Err(err)),
+        Err(err) => Err(err),
+    }
+}
+
+#[allow(deprecated)]
+fn cargo_bin_exact(name: &str) -> Result<PathBuf, CargoBinError> {
     let env_keys = cargo_bin_env_keys(name);
     for key in &env_keys {
         if let Some(value) = std::env::var_os(key) {

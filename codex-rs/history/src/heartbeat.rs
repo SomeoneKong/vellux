@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Identifies host-marked heartbeat inputs and their exact saved instruction bodies.
 //! Unknown origins, extra content, oversized inputs and unfamiliar wrappers stay unchanged.
 
@@ -8,6 +9,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 pub const HEARTBEAT_CONTENT_KIND: &str = "user.heartbeat";
+pub const NON_USER_AUTOMATED_CONTENT_KIND: &str = "vellux.non_user_automated";
 
 /// Provenance of one accepted input, independent of the active turn's trigger.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -18,12 +20,25 @@ pub enum UserInputOrigin {
     User,
     /// Input submitted by a scheduled heartbeat, including when it steers an active turn.
     Heartbeat,
+    /// Input submitted by a queue, external channel, subagent report, monitor, cron, workflow, or hook.
+    /// Never treated as user authorization evidence.
+    NonUserAutomated,
 }
 
 impl UserInputOrigin {
     pub fn from_turn_trigger(trigger: Option<&str>) -> Self {
         match trigger {
             Some("automation_heartbeat_scheduled") => Self::Heartbeat,
+            Some(
+                "queue"
+                | "vellux_external_channel"
+                | "vellux_subagent_report"
+                | "vellux_background_shell"
+                | "vellux_monitor_event"
+                | "vellux_cron_schedule"
+                | "vellux_workflow_event"
+                | "vellux_system_hook",
+            ) => Self::NonUserAutomated,
             _ => Self::User,
         }
     }
@@ -34,12 +49,21 @@ impl UserInputOrigin {
                 role,
                 internal_chat_message_metadata_passthrough: Some(metadata),
                 ..
-            } if role == "user"
-                && metadata.content_item_kinds.as_deref().is_some_and(|kinds| {
+            } if role == "user" => {
+                if metadata.content_item_kinds.as_deref().is_some_and(|kinds| {
+                    !kinds.is_empty()
+                        && kinds
+                            .iter()
+                            .all(|kind| kind.0 == NON_USER_AUTOMATED_CONTENT_KIND)
+                }) {
+                    Self::NonUserAutomated
+                } else if metadata.content_item_kinds.as_deref().is_some_and(|kinds| {
                     kinds.len() == 1 && kinds[0].0 == HEARTBEAT_CONTENT_KIND
-                }) =>
-            {
-                Self::Heartbeat
+                }) {
+                    Self::Heartbeat
+                } else {
+                    Self::User
+                }
             }
             _ => Self::User,
         }

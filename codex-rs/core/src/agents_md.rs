@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! AGENTS.md discovery and user instruction assembly.
 //!
 //! Project-level documentation is primarily stored in files named `AGENTS.md`.
@@ -631,6 +632,143 @@ impl LoadedAgentsMd {
                 InstructionProvenance::Project { cwd, .. } => Some(cwd),
                 InstructionProvenance::Internal => None,
             })
+    }
+}
+
+/// Applies Vellux 6-source 4-mode instruction resolution (`CLAUDE.md`, `.claude/CLAUDE.md`,
+/// `CLAUDE.local.md`, unconditional `.claude/rules/*.md`, `AGENTS(.override).md`, and `@path`
+/// 5-hop imports) over the upstream-loaded instructions snapshot.
+pub(crate) fn apply_vellux_instruction_rules(
+    config: &Config,
+    loaded: Option<LoadedAgentsMd>,
+    warnings: &mut Vec<String>,
+) -> Option<LoadedAgentsMd> {
+    use vellux_rules::DiscoveryOptions;
+    use vellux_rules::InstructionDocument;
+    use vellux_rules::InstructionSourceKind;
+    use vellux_rules::discover_and_resolve_instructions;
+
+    let mut upstream_docs = Vec::new();
+    let mut thread_instructions = None;
+    let mut non_project_entries = Vec::new();
+    let mut project_env_id = String::from("local");
+    let mut project_cwd_uri: Option<PathUri> = None;
+
+    if let Some(loaded) = loaded {
+        if let Some(user_inst) = loaded.user_instructions {
+            let source_path = user_inst
+                .source
+                .as_ref()
+                .map(|p| p.to_path_buf())
+                .unwrap_or_else(|| config.codex_home.join(DEFAULT_AGENTS_MD_FILENAME).to_path_buf());
+            let is_override = source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case(LOCAL_AGENTS_MD_FILENAME));
+            upstream_docs.push(InstructionDocument {
+                source: InstructionSourceKind::GlobalAgents,
+                canonical_path: source_path,
+                content: user_inst.text,
+                is_override,
+                is_conditional: false,
+            });
+        }
+        thread_instructions = loaded.thread_instructions;
+        for entry in loaded.entries {
+            match entry.provenance {
+                InstructionProvenance::Project {
+                    source_path,
+                    environment_id,
+                    cwd,
+                } => {
+                    project_env_id = environment_id;
+                    project_cwd_uri.get_or_insert(cwd);
+                    let path_buf = std::path::PathBuf::from(source_path.inferred_native_path_string());
+                    let is_override = path_buf
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case(LOCAL_AGENTS_MD_FILENAME));
+                    upstream_docs.push(InstructionDocument {
+                        source: InstructionSourceKind::ProjectAgents,
+                        canonical_path: path_buf,
+                        content: entry.contents,
+                        is_override,
+                        is_conditional: false,
+                    });
+                }
+                InstructionProvenance::Internal => {
+                    non_project_entries.push(entry);
+                }
+            }
+        }
+    }
+
+    let cwd_path = config.cwd.to_path_buf();
+    let worktree_root = find_local_git_root(&cwd_path).unwrap_or_else(|| cwd_path.clone());
+    let opts = DiscoveryOptions {
+        worktree_root,
+        cwd: cwd_path.clone(),
+        codex_home: config.codex_home.to_path_buf(),
+        mode: config.vellux.instruction_files,
+        memory_mode: config.vellux.memory_mode,
+        repo_trusted: !config.active_project.is_untrusted(),
+        project_max_bytes: config.project_doc_max_bytes,
+        claude_md_excludes: Vec::new(),
+    };
+    let resolved = discover_and_resolve_instructions(&opts, upstream_docs);
+    warnings.extend(resolved.warnings);
+
+    let mut global_chunks = Vec::new();
+    let mut entries = non_project_entries;
+    let fallback_cwd = project_cwd_uri.unwrap_or_else(|| PathUri::from_abs_path(&config.cwd));
+    for doc in resolved.documents {
+        match doc.source {
+            InstructionSourceKind::GlobalClaude | InstructionSourceKind::GlobalAgents => {
+                global_chunks.push(doc.content);
+            }
+            InstructionSourceKind::ProjectClaude | InstructionSourceKind::ProjectAgents => {
+                let source_path = AbsolutePathBuf::from_absolute_path(&doc.canonical_path)
+                    .map(|abs| PathUri::from_abs_path(&abs))
+                    .unwrap_or_else(|_| fallback_cwd.clone());
+                entries.push(InstructionEntry {
+                    contents: doc.content,
+                    provenance: InstructionProvenance::Project {
+                        source_path,
+                        environment_id: project_env_id.clone(),
+                        cwd: fallback_cwd.clone(),
+                    },
+                });
+            }
+            InstructionSourceKind::Managed | InstructionSourceKind::Thread => {
+                entries.push(InstructionEntry {
+                    contents: doc.content,
+                    provenance: InstructionProvenance::Internal,
+                });
+            }
+        }
+    }
+
+    let user_instructions = (!global_chunks.is_empty()).then(|| Instructions {
+        text: global_chunks.join("\n\n"),
+        source: None,
+    });
+    let combined = LoadedAgentsMd {
+        user_instructions,
+        thread_instructions,
+        entries,
+    };
+    (!combined.is_empty()).then_some(combined)
+}
+
+fn find_local_git_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cur = start.to_path_buf();
+    loop {
+        if cur.join(".git").exists() {
+            return Some(cur);
+        }
+        if !cur.pop() {
+            return None;
+        }
     }
 }
 

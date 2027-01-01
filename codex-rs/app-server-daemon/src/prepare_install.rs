@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Installs complete CLI packages after confirmation. Initial starts preserve
 //! existing selections; explicit replacements migrate to dedicated packages and stay pinned.
 //! WinGet sources are verified in their original layout before staging a canonical daemon package.
@@ -16,6 +17,21 @@ use crate::Daemon;
 use crate::install_lock::acquire_install_lock;
 use crate::managed_install;
 use crate::settings::DaemonSettings;
+
+/// Returned when the running CLI binary does not belong to a packaged daemon installation
+/// (for example, a standalone release archive or local cargo build).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MissingLocalPackage;
+
+impl std::fmt::Display for MissingLocalPackage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer",
+        )
+    }
+}
+
+impl std::error::Error for MissingLocalPackage {}
 
 /// The complete CLI package offered for a daemon installation.
 pub struct InstallRequest {
@@ -155,9 +171,9 @@ async fn prepare_from_package(
         mode == InstallMode::Replace || (previous_link.is_none() && !installed),
         "daemon selection changed; retry the command"
     );
-    let source = source.context(
-        "this CLI has no complete local package; install a packaged Codex CLI or use the standalone installer",
-    )?;
+    let Some(source) = source else {
+        return Err(MissingLocalPackage.into());
+    };
     anyhow::ensure!(
         !root.canonicalize()?.starts_with(source.canonicalize()?),
         "CODEX_HOME must be outside the source CLI package"

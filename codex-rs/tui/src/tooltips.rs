@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::keymap::RuntimeKeymap;
 use crate::keymap::keymap_action_id;
 use crate::terminal_hyperlinks::HyperlinkLine;
@@ -45,14 +46,15 @@ lazy_static! {
     };
 }
 
-/// Pick a random tooltip to show to the user when starting Codex.
-pub(crate) fn get_tooltip(plan: Option<PlanType>, keymap: &TuiKeymap) -> Option<String> {
+/// Pick a random tooltip to show to the user when starting Vellux.
+pub(crate) fn get_tooltip(_plan: Option<PlanType>, keymap: &TuiKeymap) -> Option<String> {
     let mut rng = rand::rng();
-    preferred_tooltip(&mut rng, plan).or_else(|| pick_tooltip(&mut rng, keymap))
+    pick_tooltip(&mut rng, keymap)
 }
 
 /// Apply the shared announcement and promotion policy before falling back to local tips.
 /// The announcement lookup only reads the prewarmed cache.
+#[allow(dead_code)]
 pub(crate) fn preferred_tooltip<R: Rng + ?Sized>(
     rng: &mut R,
     plan: Option<PlanType>,

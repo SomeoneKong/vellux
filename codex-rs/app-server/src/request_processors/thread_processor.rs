@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 #[path = "daemon_continuation.rs"]
 mod daemon_continuation;
 
@@ -2225,6 +2226,12 @@ impl ThreadRequestProcessor {
     }
 
     async fn memory_reset_response_inner(&self) -> Result<MemoryResetResponse, JSONRPCErrorError> {
+        if self.config.vellux.uses_project_memory() {
+            return Err(invalid_request(
+                "global memory/reset is disabled while memory_mode = \"cc_project\"; native ~/.codex/memories/ is kept read-only",
+            ));
+        }
+
         let state_db = self
             .state_db
             .clone()

@@ -4,9 +4,9 @@
 Start a fresh idea with `/new`. Your existing session will be saved.
 Use `/feedback` to collect and (optionally) send logs to OpenAI when something looks off.
 Switch models or reasoning efforts with `/model`.
-Use `/permissions` to control when Codex asks for confirmation.
+Use `/permissions` to control when Vellux asks for confirmation.
 Run `/review` to get a code review of your current changes.
-Use `/skills` to list available skills or ask Codex to use one.
+Use `/skills` to list available skills or ask Vellux to use one.
 Type `$` to mention a skill inline.
 Type `@` to mention a skill, plugin, or other artifact inline.
 Use `/status` to see the current model, approvals, token usage, and more.
@@ -18,18 +18,18 @@ Use `/init` to create an `AGENTS.md` with project-specific guidance.
 Use `/mcp` to list configured Model Context Protocol tools.
 Use `/rename <name>` to rename your thread for easy finding later.
 Use `/rename` with no arguments to get a suggested name for the current thread.
-Run `codex mcp add openaiDeveloperDocs --url https://developers.openai.com/mcp` to enable the OpenAI documentation MCP in Codex.
-Visit the [OpenAI Developer Community](https://community.openai.com/c/codex/37) to share ideas with other Codex users.
+Run `vellux mcp add <name> --url <url>` to add an MCP server in Vellux.
+Use `/rename <name>` to name this session for cross-session messaging via `ListAgents` and `SendMessage`.
 In a local conversation, you can run shell commands by starting your turn with `!` (e.g. `!ls`).
 Start a message with `/` to autocomplete slash commands.
 In the main chat, press `Esc Esc` from an empty, idle composer to browse and edit your past turns.
-Codex supports key chords. When you see a keybind with a space like `a b`, it means press and release `a`, then press and release `b`.
+Vellux supports key chords. When you see a keybind with a space like `a b`, it means press and release `a`, then press and release `b`.
 The leader key is {key:global.leader}. Press it to begin common key chords.
-You can submit a turn while Codex is working to steer its behavior.
-Press {key:composer.queue} to queue a message while Codex is working. It will be sent when Codex finishes its turn.
+You can submit a turn while Vellux is working to steer its behavior.
+Press {key:composer.queue} to queue a message while Vellux is working. It will be sent when Vellux finishes its turn.
 Use `/keymap` to configure keyboard shortcuts.
 Paste an image with `ctrl+v` to attach it to your message.
-You can get straight to your list of agents from a shell with `codex agents`.
+You can get straight to your list of agents from a shell with `vellux agents`.
 Press {key:global.copy} to copy the latest agent response as Markdown.
 Use `/copy` to copy a recent turn, blockquote, or code block to your clipboard.
 Use `/vim` to toggle Vim editing.
@@ -37,10 +37,10 @@ Moving from another tool? Use `/import` to bring over your setup, project, and r
 Use `/hooks` to view and manage lifecycle hooks.
 Use `/archive` to archive the current session.
 When worktree support is available, use `/worktree` to start or continue a conversation in a separate Git worktree.
-Use `codex --worktree` to start a thread in a worktree directly from the shell.
+Use `vellux --worktree` to start a thread in a worktree directly from the shell.
 Coming back to a conversation? Use `/recap` to summarize it.
 When voice is available, use `/voice` to start or stop a voice conversation.
-When voice is available, use `/voice settings` to choose which voice Codex uses in voice mode.
+When voice is available, use `/voice settings` to choose which voice Vellux uses in voice mode.
 When goals are enabled, use `/goal` to set or inspect the objective for a long-running task.
 Use `/agents` to open the agent command center.
 Use {key:global.open_agents} to open the agent command center.

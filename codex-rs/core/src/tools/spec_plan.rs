@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::agent::exceeds_thread_spawn_depth_limit;
 use crate::agent::next_thread_spawn_depth;
 use crate::environment_selection::TurnEnvironmentSnapshot;
@@ -217,7 +218,7 @@ pub(crate) fn build_tool_router(
         );
     }
     // Don't replace a client search function just to defer tools we can expose directly.
-    let can_defer_tools = tool_search_enabled(model_info, &registry)
+    let can_defer_tools = tool_search_enabled(turn_context, model_info, &registry)
         && !dynamic_tools.iter().any(|tool| match tool {
             DynamicToolSpec::Function(tool) => tool.name == TOOL_SEARCH_TOOL_NAME,
             DynamicToolSpec::Namespace(namespace) => namespace.name == TOOL_SEARCH_TOOL_NAME,
@@ -393,7 +394,7 @@ fn apply_mcp_exposures(
     registry: &mut ToolRegistry,
 ) {
     let strict = code_mode_only_strict_3p_tools(turn_context, model_info);
-    let search_enabled = tool_search_enabled(model_info, registry);
+    let search_enabled = tool_search_enabled(turn_context, model_info, registry);
     let mode = effective_tool_mode(turn_context, model_info);
     let can_exec = exec_enabled(mode, registry);
     for tool in registry.entries_mut() {
@@ -487,7 +488,7 @@ pub(crate) fn build_core_tool_registry(
     let mut registry = ToolRegistry::default();
     let context = CoreToolPlanContext {
         tool_policy: &Default::default(),
-        can_defer_tools: tool_search_enabled(model_info, &registry),
+        can_defer_tools: tool_search_enabled(turn_context, model_info, &registry),
         turn_context,
         model_info,
         environments,
@@ -550,6 +551,110 @@ pub(crate) fn extension_tool_executors<'a>(
         })
 }
 
+pub(crate) fn vellux_headless_disallows_code_mode(turn_context: &TurnContext) -> bool {
+    if !turn_context.config.vellux.enabled
+        || !matches!(
+            turn_context.session_source,
+            codex_protocol::protocol::SessionSource::Exec
+        )
+    {
+        return false;
+    }
+    let disallowed = &turn_context.config.vellux.headless.disallowed_tools;
+    !disallowed.is_empty()
+        && (vellux_headless_matches_name(
+            disallowed,
+            &ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME),
+        ) || vellux_headless_matches_name(
+            disallowed,
+            &ToolName::plain(codex_code_mode::WAIT_TOOL_NAME),
+        ))
+}
+
+pub(crate) fn vellux_headless_disallows_tool_search(turn_context: &TurnContext) -> bool {
+    if !turn_context.config.vellux.enabled
+        || !matches!(
+            turn_context.session_source,
+            codex_protocol::protocol::SessionSource::Exec
+        )
+    {
+        return false;
+    }
+    let disallowed = &turn_context.config.vellux.headless.disallowed_tools;
+    !disallowed.is_empty()
+        && vellux_headless_matches_name(disallowed, &ToolName::plain(TOOL_SEARCH_TOOL_NAME))
+}
+
+fn vellux_headless_matches_name(list: &[String], tool_name: &ToolName) -> bool {
+    let effective_ns = tool_name
+        .namespace
+        .as_deref()
+        .unwrap_or(DEFAULT_FUNCTION_NAMESPACE);
+    let colon = format!("{effective_ns}:{}", tool_name.name);
+    let dot = format!("{effective_ns}.{}", tool_name.name);
+    let dunder = format!("{effective_ns}__{}", tool_name.name);
+    list.iter().any(|pat| {
+        pat.eq_ignore_ascii_case(&tool_name.name)
+            || pat.eq_ignore_ascii_case(&colon)
+            || pat.eq_ignore_ascii_case(&dot)
+            || pat.eq_ignore_ascii_case(&dunder)
+    })
+}
+
+fn vellux_headless_allows_tool_name(
+    cfg: &vellux_core::VelluxHeadlessConfig,
+    tool_name: &ToolName,
+) -> bool {
+    let has_allowed = !cfg.allowed_tools.is_empty();
+    let has_tools = !cfg.tools.is_empty();
+    let has_disallowed = !cfg.disallowed_tools.is_empty();
+    if !has_allowed && !has_tools && !has_disallowed {
+        return true;
+    }
+    if has_disallowed && vellux_headless_matches_name(&cfg.disallowed_tools, tool_name) {
+        return false;
+    }
+    if has_allowed && !vellux_headless_matches_name(&cfg.allowed_tools, tool_name) {
+        return false;
+    }
+    if has_tools && !vellux_headless_matches_name(&cfg.tools, tool_name) {
+        return false;
+    }
+    true
+}
+
+pub(crate) fn filter_vellux_registry(
+    registry: &mut ToolRegistry,
+    cfg: &vellux_core::VelluxHeadlessConfig,
+) {
+    if cfg.allowed_tools.is_empty() && cfg.tools.is_empty() && cfg.disallowed_tools.is_empty() {
+        return;
+    }
+    let to_remove: Vec<ToolName> = registry
+        .entries()
+        .map(|tool| tool.runtime.tool_name())
+        .filter(|name| !vellux_headless_allows_tool_name(cfg, name))
+        .collect();
+    for name in to_remove {
+        registry.remove(&name);
+    }
+}
+
+fn filter_vellux_hosted_specs(
+    hosted_specs: &mut Vec<ToolSpec>,
+    cfg: &vellux_core::VelluxHeadlessConfig,
+) {
+    let has_allowed = !cfg.allowed_tools.is_empty();
+    let has_tools = !cfg.tools.is_empty();
+    let has_disallowed = !cfg.disallowed_tools.is_empty();
+    if !has_allowed && !has_tools && !has_disallowed {
+        return;
+    }
+    hosted_specs.retain(|spec| {
+        vellux_headless_allows_tool_name(cfg, &ToolName::plain(spec.name()))
+    });
+}
+
 #[instrument(level = "trace", skip_all)]
 pub(crate) fn finalize_tool_router(
     turn_context: &TurnContext,
@@ -566,7 +671,25 @@ pub(crate) fn finalize_tool_router(
     hosted_specs.retain(|spec| registry.tool_policy.allows(&ToolName::plain(spec.name())));
     apply_direct_model_only_namespace_overrides(turn_context, &mut registry);
     enforce_strict_3p_tools(turn_context, model_info, &mut registry);
+    let vellux_headless_filter = (turn_context.config.vellux.enabled
+        && matches!(
+            turn_context.session_source,
+            codex_protocol::protocol::SessionSource::Exec
+        ))
+    .then_some(&turn_context.config.vellux.headless);
+    if let Some(headless) = vellux_headless_filter {
+        filter_vellux_registry(&mut registry, headless);
+        filter_vellux_hosted_specs(&mut hosted_specs, headless);
+    }
     let tool_mode = effective_tool_mode(turn_context, model_info);
+    if matches!(tool_mode, ToolMode::CodeModeOnly)
+        && vellux_headless_disallows_code_mode(turn_context)
+    {
+        return Err(CodexErrorDetails::InvalidRequest(
+            "cannot disallow `exec` or `wait` while CodeModeOnly is active".to_string(),
+        )
+        .into());
+    }
     let code_mode_enabled = matches!(tool_mode, ToolMode::CodeMode | ToolMode::CodeModeOnly);
     if code_mode_enabled {
         for tool_name in [
@@ -592,7 +715,7 @@ pub(crate) fn finalize_tool_router(
         tool.is_trusted
             && namespace.is_some_and(|namespace| name.namespace.as_deref() == Some(namespace))
     };
-    let search_exposure = if tool_search_enabled(model_info, &registry)
+    let search_exposure = if tool_search_enabled(turn_context, model_info, &registry)
         && registry.entries().any(|tool| {
             tool.runtime.tool_name() != tool_search_name
                 && tool.exposure.is_deferred()
@@ -678,8 +801,11 @@ pub(crate) fn finalize_tool_router(
     let indirect_prefixes = registry
         .indirect_namespace_prefixes(model_messages.indirect_description_prefixes())
         .map_err(|error| CodexErrorDetails::InvalidRequest(error.to_string()))?;
-    let (code_mode_tool_names, exec_definitions) =
-        register_code_mode_executors(turn_context, model_info, &mut registry, &indirect_prefixes);
+    let (code_mode_tool_names, exec_definitions) = if code_mode_enabled {
+        register_code_mode_executors(turn_context, model_info, &mut registry, &indirect_prefixes)
+    } else {
+        (BTreeMap::new(), None)
+    };
     assemble_tool_router(
         turn_context,
         model_info,
@@ -1221,8 +1347,13 @@ fn exec_enabled(mode: ToolMode, registry: &ToolRegistry) -> bool {
             .allows(&ToolName::plain(codex_code_mode::PUBLIC_TOOL_NAME))
 }
 
-fn tool_search_enabled(model: &ModelInfo, registry: &ToolRegistry) -> bool {
+fn tool_search_enabled(
+    turn_context: &TurnContext,
+    model: &ModelInfo,
+    registry: &ToolRegistry,
+) -> bool {
     model.supports_search_tool
+        && !vellux_headless_disallows_tool_search(turn_context)
         && registry
             .tool_policy
             .allows(&ToolName::plain(TOOL_SEARCH_TOOL_NAME))
@@ -1653,8 +1784,55 @@ fn add_core_utility_tools(
     let environment_mode = tool_environment_mode(context.environments);
     let model_messages = ResolvedModelMessages::from_model(context.model_info);
 
-    if turn_context.config.update_plan_enabled {
+    if turn_context.config.vellux.uses_cc_task_graph() {
+        // Mutually exclusive task mode: expose shared dependency task graph and suppress `update_plan`.
+        registry.add(crate::tools::handlers::vellux_tools::TaskCreateHandler);
+        registry.add(crate::tools::handlers::vellux_tools::TaskUpdateHandler);
+        registry.add(crate::tools::handlers::vellux_tools::TaskListHandler);
+        registry.add(crate::tools::handlers::vellux_tools::TaskGetHandler);
+    } else if turn_context.config.update_plan_enabled {
         registry.add(PlanHandler);
+    }
+
+    if turn_context.config.vellux.uses_workspace_tools() {
+        registry.add(crate::tools::handlers::vellux_tools::ReadToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::EditToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::WriteToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::GrepToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::GlobToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::WebFetchToolHandler);
+        registry.add(crate::tools::handlers::vellux_tools::ReadPersistedOutputHandler);
+        registry.add(crate::tools::handlers::vellux_tools::ContextStatusHandler);
+        registry.add(crate::tools::handlers::vellux_tools::RewindPreviewHandler);
+        registry.add(crate::tools::handlers::vellux_tools::RewindApplyHandler);
+        registry.add(crate::tools::handlers::vellux_tools::SkillRunHandler);
+    }
+    if turn_context.config.vellux.uses_automation_tools() {
+        registry.add(crate::tools::handlers::vellux_tools::TaskOutputHandler);
+        registry.add(crate::tools::handlers::vellux_tools::TaskStopHandler);
+        registry.add(crate::tools::handlers::vellux_tools::MonitorHandler);
+        registry.add(crate::tools::handlers::vellux_tools::CronCreateHandler);
+        registry.add(crate::tools::handlers::vellux_tools::CronListHandler);
+        registry.add(crate::tools::handlers::vellux_tools::CronDeleteHandler);
+        registry.add(crate::tools::handlers::vellux_tools::EnterWorktreeHandler);
+        registry.add(crate::tools::handlers::vellux_tools::ExitWorktreeHandler);
+    }
+    if turn_context.config.vellux.uses_mcp_channels() {
+        registry.add(crate::tools::handlers::vellux_tools::McpPromptHandler);
+        registry.add(crate::tools::handlers::vellux_tools::ChannelBridgeHandler);
+    }
+    if turn_context.config.vellux.uses_project_memory() {
+        registry.add(crate::tools::handlers::vellux_tools::MemoryListHandler);
+        registry.add(crate::tools::handlers::vellux_tools::MemoryReadHandler);
+        registry.add(crate::tools::handlers::vellux_tools::MemoryWriteHandler);
+        registry.add(crate::tools::handlers::vellux_tools::MemoryDeleteHandler);
+    }
+    if turn_context.config.vellux.uses_peer_inbox() {
+        registry.add(crate::tools::handlers::vellux_tools::ListAgentsHandler);
+        registry.add(crate::tools::handlers::vellux_tools::SendMessageHandler);
+    }
+    if turn_context.config.vellux.uses_workflows() {
+        registry.add(crate::tools::handlers::vellux_tools::WorkflowHandler);
     }
 
     if features.enabled(Feature::DeferredExecutor) {

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::App;
 use crate::app_event::AppEvent;
 use crate::app_event::ThreadGoalSetMode;
@@ -19,7 +20,7 @@ use codex_protocol::ThreadId;
 const PERSISTENT_GOAL_USAGE: &str = "Use /goal to enable persistent mode, then send your task.";
 const EPHEMERAL_THREAD_GOAL_ERROR_MESSAGE: &str = concat!(
     "Goals need a saved session. This session is temporary.\n",
-    "Run `codex` to start a saved session, or `codex resume` / `/resume` to reopen one.",
+    "Run `vellux` to start a saved session, or `vellux resume` / `/resume` to reopen one.",
 );
 
 impl App {

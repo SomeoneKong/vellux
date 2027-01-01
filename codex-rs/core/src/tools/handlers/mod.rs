@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 pub(crate) mod apply_patch;
 pub(crate) mod apply_patch_spec;
 mod config;
@@ -36,6 +37,8 @@ pub(crate) mod test_sync_spec;
 mod tool_search;
 pub(crate) mod tool_search_spec;
 pub(crate) mod unified_exec;
+pub(crate) mod vellux_hooks;
+pub(crate) mod vellux_tools;
 mod view_image;
 pub(crate) mod view_image_spec;
 mod wait_for_environment;

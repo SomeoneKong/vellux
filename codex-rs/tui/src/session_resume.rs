@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Resolve saved-session state needed before resuming or forking a thread.
 //!
 //! The app-server API owns thread metadata. This module coordinates the TUI-specific
@@ -64,7 +65,7 @@ pub(crate) async fn validate_resume_target(
         let parent_hint = thread
             .parent_thread_id
             .map_or_else(String::new, |parent_id| {
-                format!("\nResume its parent session instead: codex resume {parent_id}")
+                format!("\nResume its parent session instead: vellux resume {parent_id}")
             });
         color_eyre::eyre::bail!("Cannot resume a Guardian review thread.{parent_hint}");
     }

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -18,6 +19,28 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 use tracing::warn;
+
+pub const CLAUDE_CHANNEL_NOTIFICATION_METHOD: &str = "notifications/claude/channel";
+pub const CLAUDE_CHANNEL_PERMISSION_METHOD: &str = "notifications/claude/channel/permission";
+
+/// Returns `true` when `method` is a Claude Code bidirectional MCP Channel server notification.
+#[must_use]
+pub fn is_claude_channel_notification(method: &str) -> bool {
+    method == CLAUDE_CHANNEL_NOTIFICATION_METHOD || method == CLAUDE_CHANNEL_PERMISSION_METHOD
+}
+
+fn claude_channel_bus() -> &'static tokio::sync::broadcast::Sender<CustomNotification> {
+    static BUS: std::sync::OnceLock<tokio::sync::broadcast::Sender<CustomNotification>> =
+        std::sync::OnceLock::new();
+    BUS.get_or_init(|| tokio::sync::broadcast::channel(256).0)
+}
+
+/// Subscribes to live inbound `notifications/claude/channel` and
+/// `notifications/claude/channel/permission` JSON-RPC notifications received over MCP transports.
+pub fn subscribe_claude_channel_notifications()
+-> tokio::sync::broadcast::Receiver<CustomNotification> {
+    claude_channel_bus().subscribe()
+}
 
 pub(crate) const MAX_EVENT_NOTIFICATION_BYTES: usize = 1024 * 1024;
 const MAX_QUEUED_EVENT_NOTIFICATION_BYTES: usize = 2 * 1024 * 1024;
@@ -196,6 +219,10 @@ where
             else {
                 return Some(message);
             };
+            if is_claude_channel_notification(&notification.method) {
+                let _ = claude_channel_bus().send(notification.clone());
+                continue;
+            }
             if !notification.method.starts_with("notifications/events/") {
                 return Some(message);
             }

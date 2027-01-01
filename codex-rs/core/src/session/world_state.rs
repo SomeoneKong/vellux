@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::cell::LazyCell;
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -33,6 +34,7 @@ use crate::context::world_state::PluginsInstructionsState;
 use crate::context::world_state::RealtimeState;
 use crate::context::world_state::ToolsState;
 use crate::context::world_state::TopLevelToolsState;
+use crate::context::world_state::VelluxInstructionsState;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSection;
 use crate::context::world_state::format_agent_paths;
@@ -168,7 +170,9 @@ impl Session {
         );
         let render_current_instructions = || {
             let instructions = render_model_instructions(model_info);
-            if !turn_context.config.update_plan_enabled
+            let update_plan_active = turn_context.config.update_plan_enabled
+                && !turn_context.config.vellux.uses_cc_task_graph();
+            if !update_plan_active
                 && turn_context.config.model_catalog.is_none()
                 && (incremental_tools
                     || turn_context.config.base_instructions.is_none()
@@ -415,11 +419,13 @@ impl Session {
             ));
         }
         if turn_context.config.include_collaboration_mode_instructions {
+            let update_plan_active = turn_context.config.update_plan_enabled
+                && !turn_context.config.vellux.uses_cc_task_graph();
             world_state.add_section(CollaborationModeState::from_collaboration_mode(
                 step_context.active_collaboration_mode,
                 &settings.effective_collaboration_mode().settings,
                 model_messages.collaboration_modes(),
-                turn_context.config.update_plan_enabled,
+                update_plan_active,
                 turn_context.config.model_catalog.is_some(),
             ));
         }
@@ -667,6 +673,7 @@ impl Session {
                     .additional_developer_instructions
                     .as_ref(),
             ));
+            world_state.add_section(VelluxInstructionsState::new(&turn_context.config.vellux));
         }
         // A child can see the root's budget through forked history.
         if !turn_context.root_capabilities_restricted {

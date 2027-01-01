@@ -1,4 +1,6 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::discover_external_memory_files;
+use crate::memory::discover_external_memory_files_without_sessions;
 use crate::memory_import::memory_versions;
 use crate::memory_import::projects_needing_import;
 use crate::memory_import::resources_root;
@@ -14,8 +16,13 @@ pub(super) fn detect(
     codex_home: &Path,
     external_agent_home: &Path,
     selection: MemoryVersion,
+    allow_session_scan: bool,
 ) -> io::Result<Option<ExternalAgentConfigMigrationItem>> {
-    let memory_files = discover_external_memory_files(external_agent_home)?;
+    let memory_files = if allow_session_scan {
+        discover_external_memory_files(external_agent_home)?
+    } else {
+        discover_external_memory_files_without_sessions(external_agent_home)?
+    };
     let mut memory = BTreeSet::new();
     for version in memory_versions(codex_home, selection)? {
         memory.extend(projects_needing_import(

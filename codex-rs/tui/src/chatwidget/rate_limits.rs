@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Rate-limit warning, prompt, and notice surfaces, plus quota-aware account refresh cadence.
 
 use super::*;
@@ -486,7 +487,10 @@ impl ChatWidget {
 
             self.cache_rate_limit_snapshot(limit_id, &snapshot, source);
 
-            if !warnings.is_empty() && !usage_notice::warnings_hidden() {
+            if !warnings.is_empty()
+                && !self.config.vellux.suppresses_usage_limit_warnings()
+                && !usage_notice::warnings_hidden()
+            {
                 for mut warning in warnings {
                     if !matches!(source, RateLimitSnapshotSource::ProviderTurn) {
                         warning.push_str(" Run /status for a breakdown.");
@@ -601,10 +605,12 @@ impl ChatWidget {
     }
 
     fn rate_limit_switch_prompt_hidden(&self) -> bool {
-        self.local_settings
-            .notices
-            .hide_rate_limit_model_nudge
-            .unwrap_or(false)
+        self.config.vellux.suppresses_usage_limit_warnings()
+            || self
+                .local_settings
+                .notices
+                .hide_rate_limit_model_nudge
+                .unwrap_or(false)
             || usage_notice::warnings_hidden()
     }
 

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Reads memory context from the loaded thread's resolved version, without fallback.
 
 use super::*;
@@ -11,20 +12,25 @@ impl ThreadRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let (_, thread) = self.load_thread(&params.thread_id).await?;
         let config = thread.config().await;
-        let summary =
-            if config.features.enabled(Feature::MemoryTool) && config.memories.use_memories {
-                tokio::fs::read_to_string(
-                    config
-                        .codex_home
-                        .join(config.memories.version.directory_name())
-                        .join("memory_summary.md"),
-                )
+        let summary = if config.vellux.uses_project_memory() {
+            let project_root = vellux_memory::resolve_project_memory_root(config.cwd.as_path());
+            tokio::fs::read_to_string(project_root.join(".memory").join("MEMORY.md"))
                 .await
                 .ok()
                 .filter(|summary| !summary.trim().is_empty())
-            } else {
-                None
-            };
+        } else if config.features.enabled(Feature::MemoryTool) && config.memories.use_memories {
+            tokio::fs::read_to_string(
+                config
+                    .codex_home
+                    .join(config.memories.version.directory_name())
+                    .join("memory_summary.md"),
+            )
+            .await
+            .ok()
+            .filter(|summary| !summary.trim().is_empty())
+        } else {
+            None
+        };
         Ok(Some(ThreadMemoryReadResponse { summary }.into()))
     }
 }

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use bytes::Bytes;
 use http::HeaderMap;
 use http::HeaderValue;
@@ -81,6 +82,11 @@ impl EncodedJsonBody {
         self.trace_bytes.as_ref().unwrap_or(&self.bytes)
     }
 }
+
+/// Maximum uncompressed request body size eligible for `zstd` request compression (64 MiB).
+/// Bodies larger than this are sent uncompressed so upstream gateways enforcing a 64 MiB
+/// decompression cap never truncate the payload.
+pub const MAX_ZSTD_REQUEST_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum RequestCompression {
@@ -275,28 +281,37 @@ impl Request {
             }
 
             let pre_compression_bytes = body.bytes.len();
-            let compression_start = std::time::Instant::now();
-            let (compressed, content_encoding) = match self.compression {
-                RequestCompression::None => unreachable!("guarded by compression != None"),
-                RequestCompression::Zstd => (
-                    zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3)
-                        .map_err(|err| err.to_string())?,
-                    HeaderValue::from_static("zstd"),
-                ),
-            };
-            let post_compression_bytes = compressed.len();
-            let compression_duration = compression_start.elapsed();
+            if pre_compression_bytes > MAX_ZSTD_REQUEST_BODY_BYTES {
+                tracing::debug!(
+                    pre_compression_bytes,
+                    max_bytes = MAX_ZSTD_REQUEST_BODY_BYTES,
+                    "Skipping zstd request compression because payload exceeds max limit"
+                );
+                body.bytes.clone()
+            } else {
+                let compression_start = std::time::Instant::now();
+                let (compressed, content_encoding) = match self.compression {
+                    RequestCompression::None => unreachable!("guarded by compression != None"),
+                    RequestCompression::Zstd => (
+                        zstd::stream::encode_all(std::io::Cursor::new(body.as_bytes()), 3)
+                            .map_err(|err| err.to_string())?,
+                        HeaderValue::from_static("zstd"),
+                    ),
+                };
+                let post_compression_bytes = compressed.len();
+                let compression_duration = compression_start.elapsed();
 
-            headers.insert(http::header::CONTENT_ENCODING, content_encoding);
+                headers.insert(http::header::CONTENT_ENCODING, content_encoding);
 
-            tracing::debug!(
-                pre_compression_bytes,
-                post_compression_bytes,
-                compression_duration_ms = compression_duration.as_millis(),
-                "Compressed request body with zstd"
-            );
+                tracing::debug!(
+                    pre_compression_bytes,
+                    post_compression_bytes,
+                    compression_duration_ms = compression_duration.as_millis(),
+                    "Compressed request body with zstd"
+                );
 
-            Bytes::from(compressed)
+                Bytes::from(compressed)
+            }
         } else {
             body.bytes.clone()
         };
@@ -481,6 +496,31 @@ mod tests {
             };
             assert_eq!(bytes, wire.as_bytes());
         }
+    }
+
+    #[test]
+    fn prepare_body_for_send_skips_zstd_above_size_limit() {
+        let oversized = vec![b'a'; MAX_ZSTD_REQUEST_BODY_BYTES + 1];
+        let body = EncodedJsonBody {
+            bytes: Bytes::from(oversized),
+            trace_bytes: None,
+            omit_from_logs: false,
+            private: false,
+            prepared: false,
+        };
+        let mut request =
+            Request::new(Method::POST, "https://example.com/v1/responses".to_string())
+                .with_compression(RequestCompression::Zstd);
+        request.body = Some(RequestBody::EncodedJson(body));
+
+        let prepared = request
+            .prepare_body_for_send()
+            .expect("oversized body should prepare uncompressed");
+        assert!(!prepared.headers.contains_key(http::header::CONTENT_ENCODING));
+        assert_eq!(
+            prepared.body.as_ref().map(Bytes::len),
+            Some(MAX_ZSTD_REQUEST_BODY_BYTES + 1)
+        );
     }
 }
 

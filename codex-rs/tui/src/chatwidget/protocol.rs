@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::*;
 
 impl ChatWidget {
@@ -431,7 +432,11 @@ impl ChatWidget {
                 ]);
             }
             ServerNotification::Warning(notification) => {
-                if self.warning_display_state.startup_complete {
+                if let Some(cell) = history_cell::try_parse_cross_session_event(&notification.message) {
+                    self.dismiss_turn_welcome(replay_kind);
+                    self.add_to_history(cell);
+                    self.request_redraw();
+                } else if self.warning_display_state.startup_complete {
                     self.on_warning(notification.message);
                 } else if self
                     .warning_display_state

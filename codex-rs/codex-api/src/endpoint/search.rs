@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::auth::SharedAuthProvider;
 use crate::endpoint::session::EndpointSession;
 use crate::error::ApiError;
@@ -5,6 +6,7 @@ use crate::provider::Provider;
 use crate::search::SearchRequest;
 use crate::search::SearchResponse;
 use codex_client::HttpTransport;
+use codex_client::RequestCompression;
 use codex_client::RequestTelemetry;
 use http::HeaderMap;
 use http::Method;
@@ -16,18 +18,26 @@ const SEARCH_ENDPOINT: &str = "alpha/search";
 
 pub struct SearchClient<T: HttpTransport> {
     session: EndpointSession<T>,
+    compression: RequestCompression,
 }
 
 impl<T: HttpTransport> SearchClient<T> {
     pub fn new(transport: T, provider: Provider, auth: SharedAuthProvider) -> Self {
         Self {
             session: EndpointSession::new(transport, provider, auth),
+            compression: RequestCompression::None,
         }
+    }
+
+    pub fn with_compression(mut self, compression: RequestCompression) -> Self {
+        self.compression = compression;
+        self
     }
 
     pub fn with_telemetry(self, request: Option<Arc<dyn RequestTelemetry>>) -> Self {
         Self {
             session: self.session.with_request_telemetry(request),
+            compression: self.compression,
         }
     }
 
@@ -38,9 +48,18 @@ impl<T: HttpTransport> SearchClient<T> {
     ) -> Result<SearchResponse, ApiError> {
         let body = to_value(request)
             .map_err(|e| ApiError::Stream(format!("failed to encode search request: {e}")))?;
+        let compression = self.compression;
         let resp = self
             .session
-            .execute(Method::POST, SEARCH_ENDPOINT, extra_headers, Some(body))
+            .execute_with(
+                Method::POST,
+                SEARCH_ENDPOINT,
+                extra_headers,
+                Some(body),
+                move |req| {
+                    req.compression = compression;
+                },
+            )
             .await?;
         serde_json::from_slice(&resp.body)
             .map_err(|e| ApiError::Stream(format!("failed to decode search response: {e}")))
@@ -301,6 +320,43 @@ mod tests {
                 results: None,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn search_applies_configured_request_compression() {
+        let transport = CapturingTransport::new(
+            serde_json::to_vec(&json!({
+                "encrypted_output": null,
+                "output": "compressed search result",
+            }))
+            .expect("serialize response"),
+        );
+        let client = SearchClient::new(transport.clone(), provider(), Arc::new(DummyAuth))
+            .with_compression(RequestCompression::Zstd);
+
+        let _ = client
+            .search(
+                &SearchRequest {
+                    id: "search-session".to_string(),
+                    model: "gpt-test".to_string(),
+                    reasoning: None,
+                    input: None,
+                    commands: None,
+                    settings: None,
+                    max_output_tokens: None,
+                },
+                HeaderMap::new(),
+            )
+            .await
+            .expect("search should succeed");
+
+        let captured = transport
+            .last_request
+            .lock()
+            .expect("lock request store")
+            .clone()
+            .expect("request captured");
+        assert_eq!(captured.compression, RequestCompression::Zstd);
     }
 
     #[test]

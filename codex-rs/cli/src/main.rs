@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use clap::Args;
 use clap::CommandFactory;
 use clap::Parser;
@@ -106,20 +107,17 @@ use codex_protocol::auth::AuthMode;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::user_input::UserInput;
 
-/// Codex CLI
+/// Vellux CLI
 ///
 /// If no subcommand is specified, options will be forwarded to the interactive CLI.
 #[derive(Debug, Parser)]
 #[clap(
     author,
-    version,
+    version = vellux_cli::VELLUX_SEMVER,
     // If a sub‑command is given, ignore requirements of the default args.
     subcommand_negates_reqs = true,
-    // The executable is sometimes invoked via a platform‑specific name like
-    // `codex-x86_64-unknown-linux-musl`, but the help output should always use
-    // the generic `codex` command name that users run.
-    bin_name = "codex",
-    override_usage = "codex [OPTIONS] [PROMPT]\n       codex [OPTIONS] <COMMAND> [ARGS]"
+    bin_name = "vellux",
+    override_usage = "vellux [OPTIONS] [PROMPT]\n       vellux [OPTIONS] <COMMAND> [ARGS]"
 )]
 struct MultitoolCli {
     #[clap(flatten)]
@@ -147,7 +145,7 @@ enum Subcommand {
     #[clap(hide = true)]
     TcpTunnel(codex_tcp_tunnel::Args),
 
-    /// Run Codex non-interactively.
+    /// Run Vellux non-interactively.
     #[clap(visible_alias = "e")]
     Exec(ExecCli),
 
@@ -164,10 +162,10 @@ enum Subcommand {
     /// Remove stored authentication credentials.
     Logout(LogoutCommand),
 
-    /// Manage external MCP servers for Codex.
+    /// Manage external MCP servers for Vellux.
     Mcp(McpCli),
 
-    /// Manage Codex plugins.
+    /// Manage Vellux plugins.
     Plugin(PluginCli),
 
     /// [experimental] Run the app server or related tooling.
@@ -183,16 +181,13 @@ enum Subcommand {
     /// Generate shell completion scripts.
     Completion(CompletionCommand),
 
-    /// Update Codex to the latest version.
-    ///
-    /// If automatic updates are enabled, this also updates the managed background
-    /// server. Restarting the server may interrupt active or queued work.
+    /// Self-update is disabled in Vellux (prints release download instructions).
     Update,
 
-    /// Diagnose local Codex installation, config, auth, and runtime health.
+    /// Diagnose local Vellux installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
 
-    /// Run commands within a Codex-provided sandbox.
+    /// Run commands within a Vellux-provided sandbox.
     Sandbox(SandboxCommand),
 
     /// Debugging tools.
@@ -803,7 +798,7 @@ fn run_update_action(
 ) -> anyhow::Result<()> {
     if let UpdateAction::Daemon(source) = action {
         let executable = cli_executable
-            .ok_or_else(|| anyhow::anyhow!("Cannot locate the launching Codex CLI"))?;
+            .ok_or_else(|| anyhow::anyhow!("Cannot locate the launching Vellux CLI"))?;
         println!("Updating the local background server...");
         let status = std::process::Command::new(executable)
             .args(source.command_args())
@@ -883,27 +878,14 @@ fn resolve_windows_update_command_from_path(
         .ok_or_else(|| anyhow::anyhow!("could not find update command `{command}` on PATH"))
 }
 
-async fn run_update_command(root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
-    #[cfg(debug_assertions)]
-    {
-        let _ = root_config_overrides;
-        anyhow::bail!(
-            "`codex update` is not available in debug builds. Install a release build of Codex to use this command."
-        );
-    }
-
-    #[cfg(not(debug_assertions))]
-    {
-        let Some(action) = codex_tui::get_update_action() else {
-            anyhow::bail!(
-                "Could not detect the Codex installation method. Please update manually: https://developers.openai.com/codex/cli/"
-            );
-        };
-        update_cli_and_daemon(action, root_config_overrides).await
-    }
+async fn run_update_command(_root_config_overrides: &CliConfigOverrides) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "Self-update via upstream package managers is disabled in Vellux to avoid overwriting OpenAI Codex.\nDownload the latest Vellux release from https://github.com/SomeoneKong/vellux/releases"
+    );
 }
 
 #[cfg(any(not(debug_assertions), all(test, unix)))]
+#[allow(dead_code)]
 async fn update_cli_and_daemon(
     action: UpdateAction,
     root_config_overrides: &CliConfigOverrides,
@@ -1089,6 +1071,9 @@ fn stage_str(stage: Stage) -> &'static str {
 }
 
 fn main() -> anyhow::Result<()> {
+    if vellux_cli::maybe_handle_info_flags(std::env::args_os()) {
+        return Ok(());
+    }
     codex_build_info::initialize!();
     // arg0_dispatch strips the credential before any helpers or threads start.
     let resume_token = std::env::var(codex_arg0::TERMINAL_RESUME_TOKEN_ENV).ok();
@@ -1131,8 +1116,17 @@ async fn dispatch_cli(
     remote_control_disabled: bool,
     resume_token: Option<String>,
 ) -> anyhow::Result<Option<impl Future<Output = anyhow::Result<()>>>> {
-    let mut cli = config_override_args::try_parse_from(std::env::args_os())
-        .unwrap_or_else(|error| error.exit());
+    let translated_argv = vellux_cli::preprocess_argv(std::env::args_os()).map_err(|err| {
+        eprintln!("vellux: {}", err.message);
+        anyhow::Error::msg(err.message)
+    })?;
+    let mut cli = match config_override_args::try_parse_from(translated_argv.argv.iter().cloned()) {
+        Ok(cli) => cli,
+        Err(error) => {
+            drop(translated_argv);
+            error.exit();
+        }
+    };
     if (cli.interactive.cloud.enabled || cli.interactive.cloud.environment.is_some())
         && !matches!(
             cli.subcommand,
@@ -1297,7 +1291,7 @@ async fn dispatch_cli(
                 && let Some(exec_endpoint) = &exec_cli.remote
                 && root_endpoint != exec_endpoint
             {
-                anyhow::bail!("`codex exec` received conflicting remote server endpoints");
+                anyhow::bail!("`vellux exec` received conflicting remote server endpoints");
             }
             exec_cli.remote = exec_cli.remote.or(root_remote);
             exec_cli.remote_auth_token_env = exec_cli
@@ -2129,7 +2123,7 @@ fn profile_v2_for_subcommand<'a>(
             subcommand: DebugSubcommand::PromptInput(_),
         }) => Ok(Some(profile_v2)),
         _ => anyhow::bail!(
-            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex exec`, `codex review`, `codex resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex fork`, `codex mcp`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
+            "--profile only applies to runtime commands, `vellux mcp`, and `vellux migrate-nfs-db`: `vellux`, `vellux exec`, `vellux review`, `vellux resume`, `vellux queue`, `vellux archive`, `vellux delete`, `vellux unarchive`, `vellux fork`, `vellux mcp`, `vellux migrate-nfs-db`, `vellux sandbox`, and `vellux debug prompt-input`."
         ),
     }
 }
@@ -2382,6 +2376,12 @@ async fn run_debug_clear_memories_command(
         .build()
         .await?;
 
+    if let vellux_memory::MemoryRouteDecision::UnsupportedInProjectMode { message } =
+        vellux_memory::route_memory_operation(&config.vellux, vellux_memory::MemoryOperation::Clean)
+    {
+        anyhow::bail!("{message}");
+    }
+
     let memories_path = config.sqlite_config().memories_db_path();
     let cleared_memories_db =
         StateRuntime::clear_memory_data_in_sqlite_home(config.sqlite_config()).await?;
@@ -2454,12 +2454,12 @@ fn reject_unsupported_worktree_for_subcommand(
         None => Ok(()),
         Some(Subcommand::Fork(command)) if command.session_id.is_some() && !command.last => Ok(()),
         Some(Subcommand::Fork(_)) => {
-            anyhow::bail!("`codex fork --worktree` requires an explicit session ID")
+            anyhow::bail!("`vellux fork --worktree` requires an explicit session ID")
         }
         Some(Subcommand::Exec(command)) => match &command.command {
             None | Some(ExecCommand::Fork(_)) => Ok(()),
             Some(ExecCommand::Resume(_)) => anyhow::bail!(
-                "`--worktree` cannot resume an existing session; use `codex exec fork --worktree`"
+                "`--worktree` cannot resume an existing session; use `vellux exec fork --worktree`"
             ),
             Some(ExecCommand::Review(_)) => {
                 anyhow::bail!("`--worktree` is not supported for code review")
@@ -2467,7 +2467,7 @@ fn reject_unsupported_worktree_for_subcommand(
         },
         _ => {
             anyhow::bail!(
-                "`--worktree` supports new interactive sessions, `codex fork`, `codex exec`, and `codex exec fork`"
+                "`--worktree` supports new interactive sessions, `vellux fork`, `vellux exec`, and `vellux exec fork`"
             )
         }
     }
@@ -2875,7 +2875,7 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, mut subcommand_cli: Tui
 
 fn print_completion(cmd: CompletionCommand) {
     let mut app = MultitoolCli::command();
-    let name = "codex";
+    let name = "vellux";
     generate(cmd.shell, &mut app, name, &mut std::io::stdout());
 }
 

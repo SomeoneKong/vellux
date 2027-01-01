@@ -1,3 +1,4 @@
+# Modified by Vellux (https://github.com/SomeoneKong/vellux)
 [package]
 edition.workspace = true
 license.workspace = true
@@ -25,6 +26,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 tokio = { workspace = true, features = ["fs", "sync", "time"] }
 tracing = { workspace = true, features = ["log"] }
+vellux-core = { workspace = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { workspace = true }

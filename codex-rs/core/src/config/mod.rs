@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::config::edit::ConfigEdit;
 use crate::config::edit::ConfigEditsBuilder;
 use crate::context::world_state::validate_managed_developer_instructions;
@@ -158,6 +159,7 @@ pub use codex_thread_store::ExtraConfig;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::AbsolutePathBufGuard;
 use codex_utils_path_uri::LegacyAppPathString;
+pub use vellux_core::VelluxConfig;
 use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use codex_utils_path_uri::Platform;
@@ -1112,6 +1114,12 @@ pub struct Config {
 
     /// Memories subsystem settings.
     pub memories: MemoriesConfig,
+
+    /// Vellux workflow compatibility settings (`[vellux]`).
+    pub vellux: VelluxConfig,
+
+    /// Pre-validated extra MCP servers parsed from `[vellux.mcp].extra_config` during config load.
+    pub(crate) vellux_extra_mcp_servers: HashMap<String, McpServerConfig>,
 
     /// Directory containing all Codex state (defaults to `~/.codex` but can be
     /// overridden by the `CODEX_HOME` environment variable).
@@ -2235,7 +2243,35 @@ impl Config {
         for registration in additional_plugin_registrations {
             catalog.register(registration);
         }
+        let cli_extra_mcp_servers = if self.vellux.enabled {
+            self.vellux_extra_mcp_servers.clone()
+        } else {
+            HashMap::new()
+        };
+        let managed_mcp_names: Vec<String> = self
+            .config_layer_stack
+            .requirements()
+            .mcp_servers
+            .as_ref()
+            .map(|req| req.value.keys().cloned().collect())
+            .unwrap_or_default();
+        let configured_names: Vec<String> = self.mcp_servers.get().keys().cloned().collect();
+        let cli_extra_names: Vec<String> = cli_extra_mcp_servers.keys().cloned().collect();
+        let strict_mcp_active = self.vellux.enabled && self.vellux.mcp.strict_config;
+        let effective_mcp_names: std::collections::HashSet<String> =
+            vellux_channels::resolve_effective_mcp_servers(
+                &managed_mcp_names,
+                &configured_names,
+                &cli_extra_names,
+                strict_mcp_active,
+            )
+            .into_iter()
+            .collect();
+
         for (name, server) in self.mcp_servers.get() {
+            if strict_mcp_active && !effective_mcp_names.contains(name) {
+                continue;
+            }
             let mut server = server.clone();
             if use_launch_cwds
                 && let Some((executable, path)) = self.mcp_launch_settings.configured.get(name)
@@ -2247,6 +2283,18 @@ impl Config {
                 *cwd = Some(LegacyAppPathString::from_abs_path(path));
             }
             catalog.register(McpServerRegistration::from_config(name.clone(), server));
+        }
+        let managed_mcp_set: std::collections::HashSet<&str> =
+            managed_mcp_names.iter().map(String::as_str).collect();
+        for (name, server) in cli_extra_mcp_servers {
+            if managed_mcp_set.contains(name.as_str()) {
+                tracing::warn!(
+                    server = %name,
+                    "ignoring --mcp-config server that collides with organization-managed MCP requirement"
+                );
+                continue;
+            }
+            catalog.register(McpServerRegistration::from_config(name, server));
         }
 
         McpConfig {
@@ -2327,7 +2375,66 @@ impl Config {
                 ),
         }
     }
+}
 
+fn parse_vellux_extra_mcp_servers(raw: &str) -> std::io::Result<HashMap<String, McpServerConfig>> {
+    let trimmed = raw.trim();
+    let text = if !trimmed.starts_with('{') && std::path::Path::new(trimmed).exists() {
+        std::fs::read_to_string(trimmed).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("failed to read vellux.mcp.extra_config `{trimmed}`: {err}"),
+            )
+        })?
+    } else if trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "vellux.mcp.extra_config `{trimmed}` must be an existing JSON file path or JSON object"
+            ),
+        ));
+    };
+    let val = serde_json::from_str::<serde_json::Value>(&text).map_err(|err| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("invalid JSON in vellux.mcp.extra_config: {err}"),
+        )
+    })?;
+    let servers_obj = val
+        .get("mcpServers")
+        .and_then(serde_json::Value::as_object)
+        .or_else(|| val.as_object())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "vellux.mcp.extra_config JSON must be an object (optionally containing `mcpServers`)",
+            )
+        })?;
+    let mut out = HashMap::new();
+    for (name, entry) in servers_obj {
+        let mut entry = entry.clone();
+        if let Some(obj) = entry.as_object_mut()
+            && !obj.contains_key("environment_id")
+        {
+            obj.insert(
+                "environment_id".to_string(),
+                serde_json::Value::String("local".to_string()),
+            );
+        }
+        let cfg = serde_json::from_value::<McpServerConfig>(entry).map_err(|err| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("invalid MCP server configuration for `{name}` in vellux.mcp.extra_config: {err}"),
+            )
+        })?;
+        out.insert(name.clone(), cfg);
+    }
+    Ok(out)
+}
+
+impl Config {
     pub(crate) fn prefix_mcp_tool_names(&self) -> bool {
         !self.features.enabled(Feature::NonPrefixedMcpToolNames)
             || self.non_prefixed_mcp_tool_servers.is_some()
@@ -5131,6 +5238,29 @@ impl Config {
                 })
                 .transpose()?,
             memories: memories_config,
+            vellux_extra_mcp_servers: if cfg.vellux.enabled {
+                if let Some(raw_mcp) = cfg.vellux.mcp.extra_config.as_deref() {
+                    parse_vellux_extra_mcp_servers(raw_mcp)?
+                } else {
+                    HashMap::new()
+                }
+            } else {
+                HashMap::new()
+            },
+            vellux: {
+                if cfg.vellux.enabled {
+                    cfg.vellux
+                        .headless
+                        .validate()
+                        .map_err(|msg| std::io::Error::new(std::io::ErrorKind::InvalidData, msg))?;
+                    vellux_core::set_configured_upstream_client_version(
+                        cfg.vellux.upstream_client_version.as_deref(),
+                    );
+                } else {
+                    vellux_core::set_configured_upstream_client_version(None);
+                }
+                cfg.vellux
+            },
             agent_interrupt_message_enabled,
             codex_home,
             sqlite,

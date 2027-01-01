@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::environment::environment_has_full_disk_write;
 use super::input_queue::InputQueue;
 use super::mcp_refresh::McpRefresh;
@@ -83,7 +84,7 @@ pub(crate) struct Session {
     pub(crate) context_ids: ThreadContextIds,
     pub(crate) agent_runtime: AgentRuntimeServices,
     /// Stop admitting work before shutdown takes the last task and warmup.
-    pub(super) shutting_down: CancellationToken,
+    pub(crate) shutting_down: CancellationToken,
     pub(crate) outcome_reporting: Option<AgentOutcomeReporting>,
     /// Drain accepted settings writes and command approval results before closing the rollout.
     pub(super) approval_publications: TaskTracker,
@@ -1233,6 +1234,10 @@ impl Session {
         // - initialize thread persistence with new or resumed session info
         // - perform default shell discovery
         // - load history metadata (skipped for subagents)
+        let is_non_primary_source = matches!(
+            session_source,
+            SessionSource::Internal(_) | SessionSource::SubAgent(_)
+        );
         let persistence_auth = futures::FutureExt::shared(auth_manager.auth());
         let mcp_auth = persistence_auth.clone();
         let thread_persistence_fut = async {
@@ -2310,6 +2315,8 @@ impl Session {
                     session_configuration.environments.clone(),
                 )
                 .await;
+            let is_primary_session =
+                thread_config.parent_thread_id.is_none() && !is_non_primary_source;
             let events = std::iter::once(Event {
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
@@ -2339,6 +2346,34 @@ impl Session {
             .chain(post_session_configured_events.into_iter());
             for event in events {
                 sess.send_event_raw(event).await;
+            }
+            if is_primary_session && config.vellux.uses_peer_inbox() {
+                crate::tools::handlers::vellux_tools::ensure_peer_inbox_running(
+                    &sess,
+                    &config,
+                    session_configuration.thread_name.as_deref(),
+                );
+            }
+            if is_primary_session && config.vellux.uses_mcp_channels() {
+                crate::tools::handlers::vellux_tools::ensure_channel_notification_listener(&sess);
+            }
+            if is_primary_session && config.vellux.uses_automation_tools() {
+                crate::tools::handlers::vellux_tools::maybe_resume_durable_cron(&sess, &config);
+            }
+            if is_primary_session && config.vellux.uses_hooks() {
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &sess,
+                    config.codex_home.as_path(),
+                    config.cwd.as_path(),
+                    vellux_core::VelluxHookEvent::SessionStart,
+                    "SessionStart",
+                    &sess.thread_id.to_string(),
+                    serde_json::json!({
+                        "thread_id": sess.thread_id.to_string(),
+                        "cwd": config.cwd.as_path(),
+                    }),
+                )
+                .await;
             }
             turn_environments.activate_configured(tx_event.clone());
 

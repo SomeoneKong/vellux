@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Informational, warning, update, and policy notice history cells.
 
 use super::*;
@@ -347,6 +348,131 @@ pub(crate) fn new_info_event(message: String, hint: Option<String>) -> PlainHist
     }
     let lines: Vec<Line<'static>> = vec![line.into()];
     PlainHistoryCell { lines }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CrossSessionDirection {
+    Sent,
+    Received,
+    Notice,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CrossSessionMessageCell {
+    direction: CrossSessionDirection,
+    peer: String,
+    body: String,
+}
+
+pub(crate) fn try_parse_cross_session_event(message: &str) -> Option<CrossSessionMessageCell> {
+    let (header, rest) = match message.split_once('\n') {
+        Some((first, tail)) => (first, tail),
+        None => (message, ""),
+    };
+    let (direction, peer) = if let Some(inner) = header
+        .strip_prefix("[cross-session → ")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        (CrossSessionDirection::Sent, inner)
+    } else if let Some(inner) = header
+        .strip_prefix("[cross-session ← ")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        (CrossSessionDirection::Received, inner)
+    } else if let Some(inner) = header
+        .strip_prefix("[cross-session ⓘ ")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        (CrossSessionDirection::Notice, inner)
+    } else {
+        return None;
+    };
+
+    Some(CrossSessionMessageCell {
+        direction,
+        peer: sanitize_terminal_text(peer.trim().into()).into_owned(),
+        body: sanitize_terminal_text(rest.trim().into()).into_owned(),
+    })
+}
+
+impl HistoryCell for CrossSessionMessageCell {
+    fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
+        let header = match self.direction {
+            CrossSessionDirection::Sent => Line::from(vec![
+                "→ ".fg(accent_color()).bold(),
+                "Sent to ".dim(),
+                self.peer.clone().bold(),
+            ]),
+            CrossSessionDirection::Received => Line::from(vec![
+                "← ".green().bold(),
+                "Message from ".dim(),
+                self.peer.clone().bold(),
+            ]),
+            CrossSessionDirection::Notice => Line::from(vec![
+                "ⓘ ".fg(accent_color()),
+                "Cross-session notice (".dim(),
+                self.peer.clone().bold(),
+                ")".dim(),
+            ]),
+        };
+
+        let mut lines = vec![header];
+        if !self.body.is_empty() {
+            let wrap_width = width.saturating_sub(2).max(1) as usize;
+            for raw_line in self.body.lines() {
+                let body_line = Line::from(vec!["  ".into(), raw_line.to_string().into()]);
+                let wrapped = adaptive_wrap_line(
+                    &body_line,
+                    RtOptions::new(wrap_width).subsequent_indent("  ".into()),
+                );
+                push_owned_lines(&wrapped, &mut lines);
+            }
+        }
+        lines
+    }
+
+    fn raw_lines(&self) -> Vec<Line<'static>> {
+        let header = match self.direction {
+            CrossSessionDirection::Sent => format!("→ Sent to {}", self.peer),
+            CrossSessionDirection::Received => format!("← Message from {}", self.peer),
+            CrossSessionDirection::Notice => format!("ⓘ Cross-session notice ({})", self.peer),
+        };
+        let mut lines = vec![Line::from(header)];
+        for raw_line in self.body.lines() {
+            lines.push(Line::from(format!("  {raw_line}")));
+        }
+        lines
+    }
+}
+
+#[cfg(test)]
+mod cross_session_tests {
+    use super::*;
+
+    #[test]
+    fn parses_sent_received_and_notice_cross_session_cells() {
+        let sent = try_parse_cross_session_event("[cross-session → vellux-test-1]\nping")
+            .expect("sent cell");
+        assert_eq!(sent.direction, CrossSessionDirection::Sent);
+        assert_eq!(sent.peer, "vellux-test-1");
+        assert_eq!(sent.body, "ping");
+        assert!(sent.warning_entries().is_empty());
+
+        let recv = try_parse_cross_session_event(
+            "[cross-session ← vellux-Desktop-32876]\nhello\nsecond line",
+        )
+        .expect("received cell");
+        assert_eq!(recv.direction, CrossSessionDirection::Received);
+        assert_eq!(recv.peer, "vellux-Desktop-32876");
+        assert_eq!(recv.raw_lines().len(), 3);
+
+        let notice =
+            try_parse_cross_session_event("[cross-session ⓘ vellux-test-1]\nstatus=held")
+                .expect("notice cell");
+        assert_eq!(notice.direction, CrossSessionDirection::Notice);
+
+        assert!(try_parse_cross_session_event("regular warning").is_none());
+    }
 }
 
 #[derive(Debug)]

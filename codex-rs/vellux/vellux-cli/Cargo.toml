@@ -1,0 +1,18 @@
+[package]
+name = "vellux-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "vellux_cli"
+path = "src/lib.rs"
+doctest = false
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+vellux-core = { workspace = true }

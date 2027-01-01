@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Frozen field names from the config schema, including serde aliases, flattened maps,
 //! and accepted fields omitted from the schema. Do not regenerate with new config fields.
 //! The last addition preserves per-launch revocation of MCP helper environment grants.
@@ -29,7 +30,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             responses responses_api_metadata review_model rollout_trace sandbox_mode sandbox_workspace_write
             service_tier shell_environment_policy show_raw_agent_reasoning skills sqlite_home
             suppress_unstable_features_warning thread_unload_delay_secs tool_output_token_limit tool_suggest
-            tools tui web_search windows",
+            tools tui vellux web_search windows",
         ),
         "agents" => "* default_subagent_model default_subagent_reasoning_effort enabled interrupt_message
             job_max_runtime_seconds max_concurrent_threads_per_session max_depth max_threads",
@@ -92,7 +93,7 @@ pub(super) fn fields(path: &str) -> &'static str {
         | "hooks.SessionEnd.hooks.input" | "hooks.SessionStart.hooks.input"
         | "hooks.Stop.hooks.input" | "hooks.SubagentStart.hooks.input"
         | "hooks.SubagentStop.hooks.input" | "hooks.UserPromptSubmit.hooks.input"
-        | "plugins.*.mcp_servers.*.ema_auth" => "**",
+        | "plugins.*.mcp_servers.*.ema_auth" | "vellux" => "**",
         "experimental_thread_store" | "tool_suggest.disabled_tools" | "tool_suggest.discoverables" => "id type",
         "features" | "profiles.*.features" => concat!(
             "agent_message_board agent_message_board_mcp analytics_plan_history api_key_cyber_access_programs
@@ -239,7 +240,7 @@ pub(super) fn fields(path: &str) -> &'static str {
             dual_write extract_model generate_memories max_raw_memories_for_consolidation max_rollout_age_days
             max_rollouts_per_startup max_unused_days min_rate_limit_remaining_percent min_rollout_idle_hours
             no_memories_if_mcp_or_web_search use_memories version",
-        "model_providers.*" => "auth aws base_url capabilities credential_file env_http_headers env_key env_key_instructions
+        "model_providers.*" => "auth aws base_url capabilities credential_file enable_request_compression env_http_headers env_key env_key_instructions
             experimental_bearer_token gateway_oauth http_headers location model_catalog_url name project_id
             query_params request_max_retries requires_openai_auth stream_idle_timeout_ms stream_max_retries
             supports_standalone_web_search supports_websockets websocket_connect_timeout_ms wire_api",

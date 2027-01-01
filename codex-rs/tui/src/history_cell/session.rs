@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Session headers, onboarding guidance, and transcript cards.
 
 use super::*;
@@ -42,10 +43,15 @@ pub(crate) fn with_border_with_inner_width(
 
 /// Brand title shared by the session header and the status card; each owns its own indentation.
 pub(crate) fn codex_title(version: &str) -> Vec<Span<'static>> {
+    let display_version = if version == "0.0.0" {
+        vellux_core::VELLUX_SEMVER
+    } else {
+        version
+    };
     vec![
         ">_ ".fg(accent_color()),
-        "OpenAI Codex".bold(),
-        format!(" (v{version})").dim(),
+        "Vellux".bold(),
+        format!(" (v{display_version})").dim(),
     ]
 }
 
@@ -244,7 +250,7 @@ pub(crate) fn getting_started() -> PlainHistoryCell {
         Line::from(vec![
             "  ".into(),
             "/init".into(),
-            " - create an AGENTS.md file with instructions for Codex".dim(),
+            " - create an AGENTS.md file with instructions for Vellux".dim(),
         ]),
         Line::from(vec![
             "  ".into(),
@@ -254,7 +260,7 @@ pub(crate) fn getting_started() -> PlainHistoryCell {
         Line::from(vec![
             "  ".into(),
             "/permissions".into(),
-            " - choose what Codex is allowed to do".dim(),
+            " - choose what Vellux is allowed to do".dim(),
         ]),
         Line::from(vec![
             "  ".into(),
@@ -405,8 +411,13 @@ impl HistoryCell for SessionHeaderHistoryCell {
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
+        let display_version = if self.version == "0.0.0" {
+            vellux_core::VELLUX_SEMVER
+        } else {
+            self.version
+        };
         let mut lines = vec![
-            Line::from(format!("OpenAI Codex (v{})", self.version)),
+            Line::from(format!("Vellux (v{display_version})")),
             Line::from(format!(
                 "model: {}{}",
                 self.model,

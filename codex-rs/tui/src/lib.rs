@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 // Forbid accidental stdout/stderr writes in the *library* portion of the TUI.
 // The standalone `codex-tui` binary prints a short help message before the
 // alternate‑screen mode starts; that file opts‑out locally via `allow`.
@@ -2366,7 +2367,18 @@ async fn run_ratatui_app(
         ..
     } = cli;
     tui.terminal_resume = terminal_resume.map(terminal_resume::Reporter::new);
-    let images = shared.into_inner().images;
+    let shared = shared.into_inner();
+    let images = shared.images;
+    let initial_name = match shared.name {
+        Some(raw) => match crate::chatwidget::normalize_thread_name(&raw) {
+            Some(name) => Some(name),
+            None => {
+                shutdown_startup_session(Some(app_server), &mut terminal_restore_guard).await;
+                return Err(color_eyre::eyre::eyre!("--name must not be empty"));
+            }
+        },
+        None => None,
+    };
 
     // Persistent app-server resumes may attach to an already-running thread,
     // where resume config overrides are ignored.
@@ -2544,6 +2556,7 @@ async fn run_ratatui_app(
         cloud_config_bundle,
         prompt,
         images,
+        initial_name,
         session_selection,
         initial_permission_config,
         feedback,

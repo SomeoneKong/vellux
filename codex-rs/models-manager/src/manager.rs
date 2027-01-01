@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::cache::FileModelsCache;
 use crate::EtagHint;
 use crate::ModelCatalogOriginator;
@@ -121,6 +122,30 @@ pub trait ModelsEndpointClient: fmt::Debug + Send + Sync {
         client_version: &'a str,
         http_client_factory: HttpClientFactory,
     ) -> ModelsEndpointFuture<'a, CoreResult<ModelsEndpointResponse>>;
+
+    /// Fetches the remote model catalog conditionally using `If-None-Match` when available.
+    fn list_models_conditional<'a>(
+        &'a self,
+        client_version: &'a str,
+        _if_none_match: Option<&'a str>,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsEndpointFuture<'a, CoreResult<ModelsEndpointFetchResult>> {
+        Box::pin(async move {
+            self.list_models(client_version, http_client_factory)
+                .await
+                .map(ModelsEndpointFetchResult::Modified)
+        })
+    }
+}
+
+/// Outcome of a conditional model catalog fetch.
+#[derive(Debug)]
+pub enum ModelsEndpointFetchResult {
+    Modified(ModelsEndpointResponse),
+    NotModified {
+        etag: Option<String>,
+        identity: String,
+    },
 }
 
 /// Catalog and validation metadata captured using the credentials for one request.
@@ -738,6 +763,12 @@ impl ModelsManager for OpenAiModelsManager {
                 Ok(Ok(()))
             ) {
                 tracing::warn!("model catalog refresh after auth change failed or timed out");
+                let initialized = self.catalog_is_initialized(&*self.remote_models.read().await);
+                if !initialized {
+                    let _ = self
+                        .try_apply_fallback_cache(CatalogLoadMode::Initialize)
+                        .await;
+                }
             }
         })
     }
@@ -1041,16 +1072,69 @@ impl OpenAiModelsManager {
     ) -> CoreResult<Resolution> {
         let client_version = crate::client_version_to_whole();
         let request_identity = self.endpoint_client.identity();
-        let ModelsEndpointResponse {
-            models,
-            etag,
-            identity,
-        } = match self
+        let fallback_entry = match request_identity.as_deref() {
+            Some(identity) => self.load_fallback_entry(identity).await,
+            None => None,
+        };
+        let (if_none_match, conditional_models) = {
+            let current = self.remote_models.read().await;
+            let raw_provider_models: Vec<ModelInfo> = current
+                .entry
+                .models
+                .iter()
+                .filter(|model| current.provider_model_ids.contains(&model.slug))
+                .cloned()
+                .collect();
+            if request_identity.is_some()
+                && current.entry.identity == request_identity
+                && current.entry.fetched_at != DateTime::<Utc>::MIN_UTC
+                && current.entry.client_version.as_deref() == Some(client_version.as_str())
+                && !raw_provider_models.is_empty()
+                && current.entry.etag.is_some()
+            {
+                (current.entry.etag.clone(), Some(raw_provider_models))
+            } else if let Some(entry) = fallback_entry.as_ref()
+                && entry.client_version.as_deref() == Some(client_version.as_str())
+                && entry.etag.is_some()
+            {
+                (entry.etag.clone(), Some(entry.models.clone()))
+            } else {
+                (None, None)
+            }
+        };
+
+        let fetch_result = self
             .endpoint_client
-            .list_models(&client_version, http_client_factory.clone())
-            .await
-        {
-            Ok(response) => response,
+            .list_models_conditional(
+                &client_version,
+                if_none_match.as_deref(),
+                http_client_factory.clone(),
+            )
+            .await;
+
+        let (models, etag, identity, from_not_modified) = match fetch_result {
+            Ok(ModelsEndpointFetchResult::Modified(ModelsEndpointResponse {
+                models,
+                etag,
+                identity,
+            })) => (models, etag, identity, false),
+            Ok(ModelsEndpointFetchResult::NotModified { etag, identity }) => {
+                if Some(&identity) == request_identity.as_ref()
+                    && let Some(models) = conditional_models
+                {
+                    (models, etag.or(if_none_match), identity, true)
+                } else {
+                    let ModelsEndpointResponse {
+                        models,
+                        etag,
+                        identity,
+                    } = self
+                        .endpoint_client
+                        .list_models(&client_version, http_client_factory.clone())
+                        .await?;
+                    (models, etag, identity, false)
+                }
+            }
             Err(error) => {
                 // A failed fetch is not an authoritative empty catalog. Keep the last
                 // successful snapshot (and its original freshness) unless access was
@@ -1097,11 +1181,19 @@ impl OpenAiModelsManager {
                         && let Some(cache) = self.settings.cache.as_ref()
                     {
                         let invalidation = async {
-                            if let Some(mut entry) = CatalogLookupPurpose::Maintenance
-                                .scope(cache.load(&client_version))
+                            let existing = match CatalogLookupPurpose::Maintenance
+                                .scope(cache.load_fallback())
                                 .await?
+                            {
+                                Some(entry) => Some(entry),
+                                None => {
+                                    CatalogLookupPurpose::Maintenance
+                                        .scope(cache.load(&client_version))
+                                        .await?
+                                }
+                            };
+                            if let Some(mut entry) = existing
                                 && entry.identity.as_deref() == Some(&identity)
-                                && entry.client_version.as_deref() == Some(&client_version)
                             {
                                 // Preserve backend lookup keys, but force a cache miss after restart.
                                 entry.fetched_at = DateTime::<Utc>::MIN_UTC;
@@ -1114,6 +1206,25 @@ impl OpenAiModelsManager {
                         if let Err(err) = invalidation.await {
                             error!("failed to invalidate models cache: {err}");
                         }
+                    }
+                } else if !access_denied
+                    && !credentials_rejected
+                    && let Some(fallback) = fallback_entry
+                    && request_identity.is_some()
+                    && request_identity == self.endpoint_client.identity()
+                {
+                    let mut current = self.remote_models.write().await;
+                    if !self.catalog_is_initialized(&current)
+                        && self.apply_remote_models(&mut current, fallback, mode)
+                    {
+                        tracing::warn!(
+                            %error,
+                            "models fetch failed; serving stale or cross-version cached catalog"
+                        );
+                        return Ok(Resolution::Cached(
+                            crate::cache::CacheLayer::Disk,
+                            current.generation,
+                        ));
                     }
                 }
                 if implicit_gateway && !credentials_rejected {
@@ -1151,7 +1262,14 @@ impl OpenAiModelsManager {
         let mut current = self.remote_models.write().await;
         if self.apply_remote_models(&mut current, entry, mode) {
             self.catalog_updates.send_replace(Some(refreshed));
-            Ok(Resolution::Fetched(Some(current.generation)))
+            if from_not_modified {
+                Ok(Resolution::Cached(
+                    crate::cache::CacheLayer::Disk,
+                    current.generation,
+                ))
+            } else {
+                Ok(Resolution::Fetched(Some(current.generation)))
+            }
         } else {
             Ok(Resolution::Fetched(None))
         }
@@ -1285,6 +1403,51 @@ impl OpenAiModelsManager {
         }
         self.apply_remote_models(&mut current, cache_entry, mode)
             .then_some(Resolution::Cached(layer, current.generation))
+    }
+
+    /// Loads a persisted cache entry for `identity` regardless of TTL or client version.
+    async fn load_fallback_entry(&self, identity: &str) -> Option<ModelsCacheEntry> {
+        let cache = self.settings.cache.as_ref()?;
+        {
+            let current = self.remote_models.read().await;
+            if current.entry.fetched_at == DateTime::<Utc>::MIN_UTC
+                && current.entry.identity.as_deref() == Some(identity)
+            {
+                return None;
+            }
+        }
+        let cache_entry = match cache.load_fallback().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return None,
+            Err(err) => {
+                error!("failed to load fallback models cache: {err}");
+                return None;
+            }
+        };
+        if cache_entry.fetched_at == DateTime::<Utc>::MIN_UTC || cache_entry.models.is_empty() {
+            return None;
+        }
+        if cache_entry.identity.as_deref() != Some(identity)
+            || self.endpoint_client.identity().as_deref() != Some(identity)
+        {
+            return None;
+        }
+        Some(cache_entry)
+    }
+
+    /// Applies a stale or cross-version persisted catalog when live refresh cannot complete.
+    async fn try_apply_fallback_cache(&self, mode: CatalogLoadMode) -> Option<Resolution> {
+        let identity = self.endpoint_client.identity()?;
+        let fallback = self.load_fallback_entry(&identity).await?;
+        let mut current = self.remote_models.write().await;
+        if self.catalog_is_initialized(&current) {
+            return Some(Resolution::Snapshot);
+        }
+        self.apply_remote_models(&mut current, fallback, mode)
+            .then_some(Resolution::Cached(
+                crate::cache::CacheLayer::Disk,
+                current.generation,
+            ))
     }
 }
 

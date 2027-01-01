@@ -1,15 +1,30 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Reports v2 readiness without exposing memory contents or persistence details to clients.
 
 use super::*;
 use codex_app_server_protocol::MemoryStatusParams;
 use codex_app_server_protocol::MemoryStatusResponse;
 use codex_protocol::MemoryVersion;
+use vellux_memory::MemoryOperation;
+use vellux_memory::MemoryRouteDecision;
+use vellux_memory::route_memory_operation;
 
 impl ThreadRequestProcessor {
     pub(crate) async fn memory_status(
         &self,
         params: MemoryStatusParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
+        if route_memory_operation(&self.config.vellux, MemoryOperation::Status)
+            == MemoryRouteDecision::ProjectLocal
+        {
+            return Ok(Some(
+                MemoryStatusResponse {
+                    v2_consolidated_threads: 0,
+                    v2_ready: true,
+                }
+                .into(),
+            ));
+        }
         let minimum = params.min_consolidated_threads.unwrap_or(20);
         if !(1..=4096).contains(&minimum) {
             return Err(invalid_params(

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::ModelCatalogOriginator;
 use chrono::DateTime;
 use chrono::Utc;
@@ -11,6 +12,8 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::fs;
 use tracing::info;
@@ -54,6 +57,17 @@ pub trait ModelsCache: fmt::Debug + Send + Sync {
                 .await?
                 .map(|entry| (entry, CacheLayer::Other)))
         })
+    }
+
+    /// Loads the most recent persisted entry regardless of TTL or client version.
+    ///
+    /// Returns `Ok(None)` when absent, explicitly invalidated (`DateTime::<Utc>::MIN_UTC`), or
+    /// empty. Used as a resilient fallback when a live catalog fetch fails or times out, and to
+    /// retrieve a cached ETag for conditional (`If-None-Match`) revalidation.
+    fn load_fallback<'a>(
+        &'a self,
+    ) -> ModelsCacheFuture<'a, Result<Option<ModelsCacheEntry>, ModelsCacheError>> {
+        Box::pin(async { Ok(None) })
     }
 
     /// Stores `entry`, replacing the snapshot for this cache implementation's lookup identity.
@@ -190,6 +204,20 @@ impl ModelsCache for FileModelsCache {
         )
     }
 
+    fn load_fallback<'a>(
+        &'a self,
+    ) -> ModelsCacheFuture<'a, Result<Option<ModelsCacheEntry>, ModelsCacheError>> {
+        Box::pin(async move {
+            let Some(cache) = load_file(&self.cache_path).await.map_err(cache_error)? else {
+                return Ok(None);
+            };
+            if cache.fetched_at == DateTime::<Utc>::MIN_UTC || cache.models.is_empty() {
+                return Ok(None);
+            }
+            Ok(Some(cache))
+        })
+    }
+
     fn store<'a>(
         &'a self,
         entry: &'a ModelsCacheEntry,
@@ -278,12 +306,31 @@ async fn load_file(cache_path: &PathBuf) -> io::Result<Option<ModelsCacheEntry>>
     }
 }
 
+static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
 async fn save_file(cache_path: &PathBuf, cache: &ModelsCacheEntry) -> Result<(), ModelsCacheError> {
     if let Some(parent) = cache_path.parent() {
         fs::create_dir_all(parent).await.map_err(cache_error)?;
     }
     let json = serde_json::to_vec_pretty(cache).map_err(cache_error)?;
-    fs::write(cache_path, json).await.map_err(cache_error)
+    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let file_name = cache_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("models_cache.json");
+    let tmp_path = cache_path.with_file_name(format!(
+        ".{file_name}.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    if let Err(err) = fs::write(&tmp_path, json).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(cache_error(err));
+    }
+    if let Err(err) = fs::rename(&tmp_path, cache_path).await {
+        let _ = fs::remove_file(&tmp_path).await;
+        return Err(cache_error(err));
+    }
+    Ok(())
 }
 
 fn cache_error(error: impl fmt::Display) -> ModelsCacheError {

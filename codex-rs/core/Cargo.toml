@@ -1,3 +1,4 @@
+# Modified by Vellux (https://github.com/SomeoneKong/vellux)
 [package]
 edition.workspace = true
 license.workspace = true
@@ -97,6 +98,12 @@ codex-utils-pty = { workspace = true }
 codex-utils-string = { workspace = true }
 codex-utils-stream-parser = { workspace = true }
 codex-windows-sandbox = { package = "codex-windows-sandbox", path = "../windows-sandbox-rs" }
+vellux-agents = { workspace = true }
+vellux-channels = { workspace = true }
+vellux-core = { workspace = true }
+vellux-memory = { workspace = true }
+vellux-rules = { workspace = true }
+vellux-tools = { workspace = true }
 dirs = { workspace = true }
 dunce = { workspace = true }
 eventsource-stream = { workspace = true }

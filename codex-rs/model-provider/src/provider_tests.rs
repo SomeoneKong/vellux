@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Unit tests for the provider module.
 
 use std::future::Future;
@@ -82,6 +83,7 @@ fn provider_for(base_url: String) -> ModelProviderInfo {
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,

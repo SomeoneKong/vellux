@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Session- and turn-scoped helpers for talking to model provider APIs.
 //!
 //! `ModelClient` is intended to live for the lifetime of a Codex session and holds the stable
@@ -2311,9 +2312,11 @@ impl ModelClientSession {
 
 impl ResponsesHttpExecutor<'_> {
     fn responses_request_compression(&self, auth: Option<&CodexAuth>) -> Compression {
-        if self.client.state.enable_request_compression
-            && auth.is_some_and(CodexAuth::uses_codex_backend)
-            && self.client.state.provider.info().is_openai()
+        let provider = self.client.state.provider.info();
+        if provider.enable_request_compression
+            || (self.client.state.enable_request_compression
+                && auth.is_some_and(CodexAuth::uses_codex_backend)
+                && provider.is_openai())
         {
             Compression::Zstd
         } else {

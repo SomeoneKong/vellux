@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! A chat's access to an initialized MCP client and its tool catalog.
 //! A pooled connection honors this chat's lease and routes input requests back to it.
 
@@ -125,6 +126,26 @@ impl ManagedClient {
         timeout: Option<Duration>,
     ) -> Result<ListResourceTemplatesResult> {
         self.with_active_shared_lease(self.client.list_resource_templates(params, timeout))
+            .await?
+    }
+
+    /// Lists prompts within this chat's lease lifetime.
+    pub(crate) async fn list_prompts(
+        &self,
+        params: Option<PaginatedRequestParams>,
+        timeout: Option<Duration>,
+    ) -> Result<rmcp::model::ListPromptsResult> {
+        self.with_active_shared_lease(self.client.list_prompts(params, timeout))
+            .await?
+    }
+
+    /// Expands a prompt within this chat's lease lifetime.
+    pub(crate) async fn get_prompt(
+        &self,
+        params: rmcp::model::GetPromptRequestParams,
+        timeout: Option<Duration>,
+    ) -> Result<rmcp::model::GetPromptResult> {
+        self.with_active_shared_lease(self.client.get_prompt(params, timeout))
             .await?
     }
 

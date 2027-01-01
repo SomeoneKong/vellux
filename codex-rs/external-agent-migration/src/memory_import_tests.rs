@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use super::*;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
@@ -27,6 +28,7 @@ async fn rejects_invalid_project_keys_before_opening_a_workspace() {
             /*state_db*/ None,
             MemoryVersion::V2,
             &[key.to_string()],
+            /*allow_session_scan*/ false,
         )
         .await
         .expect_err("reject invalid project key");

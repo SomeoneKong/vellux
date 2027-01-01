@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fmt;
@@ -9,6 +10,7 @@ use std::time::Duration;
 use crate::GatewayAuthManager;
 use codex_api::AgentIdentityTelemetry;
 use codex_api::ModelsClient;
+use codex_api::ModelsListResult;
 use codex_api::RequestTelemetry;
 use codex_api::ReqwestTransport;
 use codex_api::TransportError;
@@ -31,6 +33,7 @@ use codex_model_provider_info::ModelProviderInfo;
 use codex_models_manager::CatalogLookupPurpose;
 use codex_models_manager::ModelCatalogOriginator;
 use codex_models_manager::manager::ModelsEndpointClient;
+use codex_models_manager::manager::ModelsEndpointFetchResult;
 use codex_models_manager::manager::ModelsEndpointFuture;
 use codex_models_manager::manager::ModelsEndpointResponse;
 use codex_otel::TelemetryAuthMode;
@@ -195,9 +198,26 @@ impl OpenAiModelsEndpoint {
         client_version: &str,
         http_client_factory: HttpClientFactory,
     ) -> CoreResult<ModelsEndpointResponse> {
+        match self
+            .list_models_conditional(client_version, /*if_none_match*/ None, http_client_factory)
+            .await?
+        {
+            ModelsEndpointFetchResult::Modified(response) => Ok(response),
+            ModelsEndpointFetchResult::NotModified { .. } => Err(CodexErr::InvalidRequest(
+                "unexpected 304 Not Modified for unconditional models request".to_string(),
+            )),
+        }
+    }
+
+    async fn list_models_conditional(
+        &self,
+        client_version: &str,
+        if_none_match: Option<&str>,
+        http_client_factory: HttpClientFactory,
+    ) -> CoreResult<ModelsEndpointFetchResult> {
         timeout(
             MODELS_REFRESH_TIMEOUT,
-            self.fetch_models(client_version, http_client_factory),
+            self.fetch_models(client_version, if_none_match, http_client_factory),
         )
         .await
         .map_err(|_| CodexErr::RequestTimeout)?
@@ -206,8 +226,9 @@ impl OpenAiModelsEndpoint {
     async fn fetch_models(
         &self,
         client_version: &str,
+        if_none_match: Option<&str>,
         http_client_factory: HttpClientFactory,
-    ) -> CoreResult<ModelsEndpointResponse> {
+    ) -> CoreResult<ModelsEndpointFetchResult> {
         let resolved = resolve_request_auth(
             self.provider_info.clone(),
             self.auth_manager.clone(),
@@ -288,7 +309,7 @@ impl OpenAiModelsEndpoint {
             agent_identity_telemetry,
             auth_env: self.auth_env(),
         });
-        let (models, etag) = {
+        let result = {
             let transport = self
                 .transport_builder
                 .build(http_client_factory, request_url.clone())
@@ -296,9 +317,10 @@ impl OpenAiModelsEndpoint {
             let client = ModelsClient::new(transport, api_provider, api_auth)
                 .with_telemetry(Some(request_telemetry));
             client
-                .list_models(
+                .list_models_conditional(
                     request_url,
                     HeaderMap::new(),
+                    if_none_match,
                     (provider_catalog && self.provider_info.model_catalog_url.is_none())
                         .then_some(1024 * 1024),
                 )
@@ -320,22 +342,29 @@ impl OpenAiModelsEndpoint {
                     map_api_error(error)
                 })
         }?;
-        if provider_catalog {
-            let mut slugs = HashSet::new();
-            if models
-                .iter()
-                .any(|model| model.slug.trim().is_empty() || !slugs.insert(&model.slug))
-            {
-                return Err(CodexErr::InvalidRequest(
-                    "model catalog must contain unique, non-empty model slugs".to_string(),
-                ));
+        match result {
+            ModelsListResult::NotModified { etag } => {
+                Ok(ModelsEndpointFetchResult::NotModified { etag, identity })
+            }
+            ModelsListResult::Modified { models, etag } => {
+                if provider_catalog {
+                    let mut slugs = HashSet::new();
+                    if models
+                        .iter()
+                        .any(|model| model.slug.trim().is_empty() || !slugs.insert(&model.slug))
+                    {
+                        return Err(CodexErr::InvalidRequest(
+                            "model catalog must contain unique, non-empty model slugs".to_string(),
+                        ));
+                    }
+                }
+                Ok(ModelsEndpointFetchResult::Modified(ModelsEndpointResponse {
+                    models,
+                    etag,
+                    identity,
+                }))
             }
         }
-        Ok(ModelsEndpointResponse {
-            models,
-            etag,
-            identity,
-        })
     }
 
     fn auth_env(&self) -> AuthEnvTelemetry {
@@ -453,6 +482,20 @@ impl ModelsEndpointClient for OpenAiModelsEndpoint {
         Box::pin(OpenAiModelsEndpoint::list_models(
             self,
             client_version,
+            http_client_factory,
+        ))
+    }
+
+    fn list_models_conditional<'a>(
+        &'a self,
+        client_version: &'a str,
+        if_none_match: Option<&'a str>,
+        http_client_factory: HttpClientFactory,
+    ) -> ModelsEndpointFuture<'a, CoreResult<ModelsEndpointFetchResult>> {
+        Box::pin(OpenAiModelsEndpoint::list_models_conditional(
+            self,
+            client_version,
+            if_none_match,
             http_client_factory,
         ))
     }

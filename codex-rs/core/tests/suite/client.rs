@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use codex_config::test_support::CloudConfigBundleFixture;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_core::CompositePluginProvider;
@@ -1943,6 +1944,7 @@ async fn send_provider_auth_request(server: &MockServer, auth: ModelProviderAuth
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,
@@ -3673,6 +3675,7 @@ async fn azure_responses_request_does_not_store_and_preserves_prefixed_item_ids(
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,
@@ -4526,6 +4529,7 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,
@@ -4621,6 +4625,7 @@ async fn env_var_overrides_loaded_auth() {
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,

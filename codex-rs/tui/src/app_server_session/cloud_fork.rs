@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Allocate the fork once, then prepare its view before selecting it.
 
 use super::AppServerSession;
@@ -52,7 +53,7 @@ impl AppServerSession {
             self.commit_cloud_navigation(*prepared).await
         }
         .await
-        .map_err(|err| eyre!("Fork created. To open it, run codex --cloud resume {child}.\n{err}"))?
+        .map_err(|err| eyre!("Fork created. To open it, run vellux --cloud resume {child}.\n{err}"))?
         .thread;
         fork.session.forked_from_id = Some(parent);
         Ok(fork)

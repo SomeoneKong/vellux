@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::sync::Arc;
 
 use codex_core::config::Config;
@@ -38,6 +39,10 @@ impl MemoriesExtension {
 #[derive(Clone, Debug)]
 pub(crate) struct MemoriesExtensionConfig {
     pub(crate) enabled: bool,
+    pub(crate) project_memory_enabled: bool,
+    pub(crate) project_cwd: AbsolutePathBuf,
+    pub(crate) max_index_lines: usize,
+    pub(crate) max_index_bytes: usize,
     pub(crate) dedicated_tools: bool,
     pub(crate) codex_home: AbsolutePathBuf,
     pub(crate) version: MemoryVersion,
@@ -45,8 +50,15 @@ pub(crate) struct MemoriesExtensionConfig {
 
 impl MemoriesExtensionConfig {
     fn from_config(config: &Config) -> Self {
+        let project_memory_enabled = config.vellux.uses_project_memory();
         Self {
-            enabled: config.features.enabled(Feature::MemoryTool) && config.memories.use_memories,
+            enabled: !project_memory_enabled
+                && config.features.enabled(Feature::MemoryTool)
+                && config.memories.use_memories,
+            project_memory_enabled,
+            project_cwd: config.cwd.clone(),
+            max_index_lines: config.vellux.memory.max_index_lines,
+            max_index_bytes: config.vellux.memory.max_index_bytes,
             dedicated_tools: config.memories.dedicated_tools,
             codex_home: config.codex_home.clone(),
             version: config.memories.version,
@@ -65,6 +77,38 @@ impl ContextContributor for MemoriesExtension {
             let Some(config) = thread_store.get::<MemoriesExtensionConfig>() else {
                 return Vec::new();
             };
+            if config.project_memory_enabled {
+                let mut text = String::from(
+                    "## Project Memory (`.memory/`)\n\
+Project-local `.memory/` mode is active (`memory_mode = \"cc_project\"`). Topic files in `<project_root>/.memory/` persist across sessions and can be committed to git, with `MEMORY.md` serving as the bounded index.\n\
+Tools: `MemoryList`, `MemoryRead`, `MemoryWrite`, and `MemoryDelete`.\n\
+\n\
+### Topic Types\n\
+- `user`: user role, expertise, preferences, and working style.\n\
+- `feedback`: user corrections and confirmed approaches (including rationale and when they apply).\n\
+- `project`: ongoing project decisions, constraints, deadlines, and non-obvious context not visible in code or git history.\n\
+- `reference`: pointers to external systems, dashboards, issue trackers, or environments.\n\
+\n\
+### Characteristics\n\
+- Memory is a point-in-time snapshot of cross-session knowledge; active-session task progress lives in `TaskCreate`/`TaskUpdate`, and `MemoryWrite` applies secret redaction.\n\
+- `MEMORY.md` is truncated to the configured line/byte budget, while full notes live in per-topic Markdown files.\n",
+                );
+                let project_root =
+                    vellux_memory::resolve_project_memory_root(config.project_cwd.as_path());
+                if let Some(index) = vellux_memory::load_bounded_memory_index(
+                    project_root.as_path(),
+                    config.max_index_lines,
+                    config.max_index_bytes,
+                ) {
+                    text.push_str("\n<project-memory-index>\n");
+                    text.push_str(&index);
+                    text.push_str("</project-memory-index>\n");
+                }
+                return vec![PromptFragment::developer_policy(
+                    text,
+                    ContentItemKind(MemoryContextFragment::READ_INSTRUCTIONS_KIND.to_string()),
+                )];
+            }
             if !config.enabled {
                 return Vec::new();
             }

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::ensure_layout;
 use crate::extensions::seed_extension_instructions;
 use crate::guard;
@@ -16,6 +17,9 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::SessionSource;
 use std::sync::Arc;
 use tracing::warn;
+use vellux_memory::MemoryOperation;
+use vellux_memory::MemoryRouteDecision;
+use vellux_memory::route_memory_operation;
 
 /// Starts the asynchronous startup memory pipeline for an eligible root session.
 ///
@@ -32,6 +36,8 @@ pub fn start_memories_startup_task(
     if config.ephemeral
         || !config.features.enabled(Feature::MemoryTool)
         || source.is_non_root_agent()
+        || route_memory_operation(&config.vellux, MemoryOperation::Generate)
+            != MemoryRouteDecision::CodexNative
     {
         return;
     }

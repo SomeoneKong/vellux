@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -152,6 +153,9 @@ impl ToolCallRuntime {
         let context_ids = self.session.context_ids.clone();
         let recorded_call = recorder.prepare_direct_call(&call, &source, &self.step_context);
         let step_context = Arc::clone(&self.step_context);
+        let vellux_session = Arc::clone(&self.session);
+        let vellux_turn = Arc::clone(&self.step_context.turn);
+        let vellux_tool_name = call.tool_name.name.clone();
         let call_state = Arc::new(ToolCallState::default());
         let future = self.handle_tool_call_with_source(
             step_context,
@@ -169,13 +173,62 @@ impl ToolCallRuntime {
                     if let Some((call, _)) = recorded_call.as_mut() {
                         call.set_tool_result_metadata(result.result.tool_result_metadata());
                     }
+                    if vellux_turn.config.vellux.uses_hooks() {
+                        let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                            &vellux_session,
+                            vellux_turn.config.codex_home.as_path(),
+                            vellux_turn.config.cwd.as_path(),
+                            vellux_core::VelluxHookEvent::PostToolUse,
+                            &vellux_tool_name,
+                            &vellux_tool_name,
+                            serde_json::json!({ "tool_name": vellux_tool_name }),
+                        )
+                        .await;
+                    }
                     result.into_response(file_backed_tool_audio)
                 }
                 Err(FunctionCallError::Fatal(message)) => return Err(CodexErr::Fatal(message)),
                 Err(other) => {
+                    let blocked_pre_tool =
+                        call_state.terminal_outcome.get() == Some(&ToolCallOutcome::Blocked);
+                    if !blocked_pre_tool && vellux_turn.config.vellux.uses_hooks() {
+                        let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                            &vellux_session,
+                            vellux_turn.config.codex_home.as_path(),
+                            vellux_turn.config.cwd.as_path(),
+                            vellux_core::VelluxHookEvent::PostToolUseFailure,
+                            &vellux_tool_name,
+                            &other.to_string(),
+                            serde_json::json!({ "error": other.to_string() }),
+                        )
+                        .await;
+                    }
                     ResponseItemEnvelope::new(Self::failure_response(error_call, other).into())
                 }
             };
+            if vellux_turn.config.vellux.uses_workspace_tools()
+                && vellux_tool_name != "ReadPersistedOutput"
+                && let codex_protocol::models::ResponseItem::FunctionCallOutput {
+                    ref mut output,
+                    ..
+                } = response.item
+                && let codex_protocol::models::FunctionCallOutputBody::Text(ref mut text) =
+                    output.body
+            {
+                let vellux_state =
+                    crate::tools::handlers::vellux_tools::VelluxToolsState::for_session(
+                        &vellux_session,
+                    );
+                if let Some(stub) = vellux_state.maybe_spill_tool_output(
+                    vellux_turn.config.codex_home.as_path(),
+                    vellux_turn.config.cwd.as_path(),
+                    &vellux_tool_name,
+                    &vellux_tool_name,
+                    text,
+                ) {
+                    *text = stub;
+                }
+            }
             if let Some(text) = call_state.delivered_assistant_message.get() {
                 response
                     .metadata
@@ -326,6 +379,46 @@ impl ToolCallRuntime {
             async move {
                 let _nested_blocker = nested_blocker;
                 let _message_admission = message_admission?;
+                if matches!(
+                    source,
+                    ToolCallSource::Direct | ToolCallSource::DirectPlaintextMessage
+                ) && turn.config.vellux.uses_hooks()
+                {
+                    let pre_decision = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                        &session,
+                        turn.config.codex_home.as_path(),
+                        turn.config.cwd.as_path(),
+                        vellux_core::VelluxHookEvent::PreToolUse,
+                        &dispatch_tool_name.name,
+                        &dispatch_tool_name.name,
+                        serde_json::json!({ "tool_name": dispatch_tool_name.name }),
+                    )
+                    .or_cancel_tool(&invocation_cancellation_token)
+                    .await?;
+                    if let vellux_core::HookOutcomeDecision::Block { reason }
+                    | vellux_core::HookOutcomeDecision::Stop { reason } = pre_decision
+                    {
+                        if dispatch_call_state
+                            .terminal_outcome
+                            .set(ToolCallOutcome::Blocked)
+                            .is_ok()
+                        {
+                            super::lifecycle::notify_tool_blocked(
+                                &session,
+                                &turn,
+                                &dispatch_call_id,
+                                &dispatch_tool_name,
+                                source.clone(),
+                            )
+                            .await;
+                        }
+                        drop(dispatch_call_state.invocation.take());
+                        record_result_ready(&turn.sub_id, &dispatch_tool_name, &dispatch_call_id);
+                        return Err(ToolDispatchError::Call(FunctionCallError::RespondToModel(
+                            reason,
+                        )));
+                    }
+                }
                 // A response replayed after settlement can already have exhausted the budget.
                 // Record its denial without waiting for a handler that will never start.
                 if session.work_budget().is_exhausted() {

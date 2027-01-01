@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -197,6 +198,7 @@ fn model_provider_from_proto(
         requires_openai_auth: provider.requires_openai_auth,
         supports_websockets: provider.supports_websockets,
         supports_standalone_web_search: provider.supports_standalone_web_search,
+        enable_request_compression: false,
         capabilities: provider
             .capabilities
             .map(|capabilities| ModelProviderCapabilities {
@@ -240,6 +242,7 @@ fn model_provider_to_proto(
         requires_openai_auth,
         supports_websockets,
         supports_standalone_web_search,
+        enable_request_compression: _,
         include_internal_metadata: _,
         credential_file,
         capabilities,

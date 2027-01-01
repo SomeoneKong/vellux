@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Handles reply-bearing turn-input operations.
 //!
 //! This is the one place Core decides whether submitted input starts a turn,
@@ -987,6 +988,9 @@ impl Session {
             }
         }
         let has_trigger_turn = self.input_queue.has_trigger_turn_mailbox_items();
+        if self.is_interrupted() && !self.has_outstanding_durable_sleep() {
+            return None;
+        }
         if !has_trigger_turn
             && !self.has_outstanding_durable_sleep()
             && !self.should_wake_on_agent_messages().await

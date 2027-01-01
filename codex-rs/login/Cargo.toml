@@ -1,3 +1,4 @@
+# Modified by Vellux (https://github.com/SomeoneKong/vellux)
 [package]
 name = "codex-login"
 version.workspace = true
@@ -46,6 +47,7 @@ tokio = { workspace = true, features = [
 tracing = { workspace = true }
 url = { workspace = true }
 urlencoding = { workspace = true }
+vellux-core = { workspace = true }
 webbrowser = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 // - In the default output mode, it is paramount that the only thing written to
 //   stdout is the final message (if any).
 // - In --json mode, stdout must be valid JSONL, one event per line.
@@ -59,6 +60,8 @@ use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::ThreadSetNameParams;
+use codex_app_server_protocol::ThreadSetNameResponse;
 use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadSourceKind;
@@ -261,6 +264,7 @@ struct ExecRunArgs {
     oss: bool,
     output_schema_path: Option<PathBuf>,
     prompt: Option<String>,
+    initial_name: Option<String>,
     skip_git_repo_check: bool,
     stderr_with_ansi: bool,
     thread_source: ThreadSource,
@@ -385,7 +389,16 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         cwd,
         mut add_dir,
         worktree,
+        name,
     } = shared;
+
+    let initial_name = match name {
+        Some(raw) => Some(
+            codex_core::util::normalize_thread_name(&raw)
+                .ok_or_else(|| anyhow::anyhow!("--name must not be empty"))?,
+        ),
+        None => None,
+    };
 
     if worktree {
         if ignore_user_config {
@@ -778,7 +791,15 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
             skip_git_repo_check || get_git_repo_root(config.cwd.as_path()).is_some(),
             "Not inside a trusted directory and --skip-git-repo-check was not specified."
         );
-        let turn = remote::prepare(command, prompt, images, color, last_message_file, json_mode)?;
+        let turn = remote::prepare(
+            command,
+            prompt,
+            images,
+            initial_name,
+            color,
+            last_message_file,
+            json_mode,
+        )?;
         let model = if overrides.model.is_some()
             || cli_kv_overrides.iter().any(|(key, _)| key == "model")
         {
@@ -887,6 +908,29 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         cli_kv_overrides.push(("model_provider".to_string(), provider.clone().into()));
     }
 
+    // Apply `[vellux.headless].append_system_prompt` exclusively in headless `exec` sessions
+    // before starting the embedded app-server so start, resume, and fork threads all receive it.
+    let mut config = config;
+    if config.vellux.enabled
+        && let Some(extra) = config
+            .vellux
+            .headless
+            .append_system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        let merged = match config.developer_instructions.take() {
+            Some(existing) if !existing.trim().is_empty() => format!("{existing}\n\n{extra}"),
+            _ => extra.to_string(),
+        };
+        cli_kv_overrides.push((
+            "developer_instructions".to_string(),
+            codex_config::TomlValue::String(merged.clone()),
+        ));
+        config.developer_instructions = Some(merged);
+    }
+
     let in_process_start_args = InProcessClientStartArgs {
         required_human_approval: false,
         arg0_paths,
@@ -933,6 +977,7 @@ pub async fn run_main(mut cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Re
         oss,
         output_schema_path,
         prompt,
+        initial_name,
         skip_git_repo_check,
         stderr_with_ansi,
         thread_source: thread_source.map(Into::into).unwrap_or(ThreadSource::User),
@@ -1001,6 +1046,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         oss,
         output_schema_path,
         prompt,
+        initial_name,
         skip_git_repo_check,
         stderr_with_ansi,
         thread_source,
@@ -1234,8 +1280,9 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         Ok(embedded_client.thread_permissions(id).await?)
     };
     let permissions;
-    let (history_mode, fallback_session_configured) = if let Some(ExecCommand::Resume(args)) =
-        command.as_ref()
+    let (history_mode, fallback_session_configured, created_new_thread) = if let Some(
+        ExecCommand::Resume(args),
+    ) = command.as_ref()
     {
         if let Some(thread_id) =
             resolve_resume_thread_id(&client, &config, state_db.as_ref(), args).await?
@@ -1282,7 +1329,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             daybreak_enabled = daybreak_override
                 .or(response.thread.daybreak_enabled)
                 .unwrap_or(false);
-            (response.thread.history_mode, session_configured)
+            (response.thread.history_mode, session_configured, false)
         } else {
             let response = start_thread(&client, &mut request_ids, start_params())
                 .await
@@ -1291,7 +1338,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             let event =
                 session_configured_from_thread_start_response(&response, permissions.profile)
                     .map_err(anyhow::Error::msg)?;
-            (response.thread.history_mode, event)
+            (response.thread.history_mode, event, true)
         }
     } else if let Some(ExecCommand::Fork(args)) = command.as_ref() {
         let source_args = crate::cli::ResumeArgs {
@@ -1377,7 +1424,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             .or(response.thread.daybreak_enabled)
             .or(source_daybreak)
             .unwrap_or(false);
-        (response.thread.history_mode, session_configured)
+        (response.thread.history_mode, session_configured, true)
     } else {
         let response = start_thread(&client, &mut request_ids, start_params())
             .await
@@ -1388,7 +1435,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         permissions = read_permissions(&response.thread).await?;
         let event = session_configured_from_thread_start_response(&response, permissions.profile)
             .map_err(anyhow::Error::msg)?;
-        (response.thread.history_mode, event)
+        (response.thread.history_mode, event, true)
     };
 
     let primary_thread_id = fallback_session_configured.thread_id;
@@ -1403,6 +1450,24 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     // Waiting for a later streamed `SessionConfigured` event adds up to 10s of
     // avoidable startup latency on the in-process path.
     let mut session_configured = fallback_session_configured;
+    if created_new_thread && let Some(name) = initial_name {
+        if !config.ephemeral {
+            let _: ThreadSetNameResponse = send_request_with_response(
+                &client,
+                ClientRequest::ThreadSetName {
+                    request_id: request_ids.next(),
+                    params: ThreadSetNameParams {
+                        thread_id: primary_thread_id.to_string(),
+                        name: name.clone(),
+                    },
+                },
+                "thread/name/set",
+            )
+            .await
+            .map_err(anyhow::Error::msg)?;
+        }
+        session_configured.thread_name = Some(name);
+    }
     if matches!(initial_operation, InitialOperation::UserTurn { .. }) {
         approval_warning::warn_if_human_approval(
             session_configured.approval_policy.into(),
@@ -1454,8 +1519,39 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         let _ = interrupt_output.send(event_processor::WriteStatus::Interrupted);
     });
 
+    let effective_model_name = if !session_configured.model.is_empty() {
+        session_configured.model.clone()
+    } else {
+        config
+            .model
+            .clone()
+            .unwrap_or_else(|| "gpt-5".to_string())
+    };
+    let prevalidated_headless_budget = if config.vellux.enabled {
+        let parsed_usd = config
+            .vellux
+            .headless
+            .parse_max_budget_usd()
+            .map_err(anyhow::Error::msg)?;
+        let model_pricing = known_model_pricing_per_million(&effective_model_name);
+        let ledger = vellux_core::HeadlessBudgetLedger::new(
+            vellux_core::HeadlessBudgetConfig {
+                max_turns: config.vellux.headless.max_turns,
+                max_budget_usd: parsed_usd,
+                max_tokens: config.vellux.headless.max_tokens,
+                ..Default::default()
+            },
+            &effective_model_name,
+            model_pricing.is_some(),
+        )
+        .map_err(|err| anyhow::anyhow!("{err}"))?;
+        Some((parsed_usd, ledger))
+    } else {
+        None
+    };
+
     let mut follow_goals = false;
-    let (task_id, pending_review) = match initial_operation {
+    let (task_id, pending_review, is_review, fallback_output_schema) = match initial_operation {
         InitialOperation::ForkOnly => {
             request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span)
                 .await
@@ -1474,6 +1570,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             items,
             output_schema,
         } => {
+            let fallback_output_schema = output_schema.clone();
             // Automatic turns don't inherit the requested output schema.
             follow_goals = !resumed_in_plan_mode && output_schema.is_none();
             let cyber_access_program = match cyber_access_program {
@@ -1543,7 +1640,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             }
             let task_id = response.turn.id;
             info!("Sent prompt with event ID: {task_id}");
-            (task_id, None)
+            (task_id, None, false, fallback_output_schema)
         }
         InitialOperation::Review { review_request } => {
             let response: ReviewStartResponse = send_request_with_response(
@@ -1568,7 +1665,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             ));
             let task_id = response.turn.id.clone();
             info!("Sent review request with event ID: {task_id}");
-            (task_id, Some(response.turn))
+            (task_id, Some(response.turn), true, None)
         }
     };
     exec_span.record("turn.id", task_id.as_str());
@@ -1581,8 +1678,14 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             turn_id: task_id,
             follow_goals,
             pending_review,
+            is_review,
+            output_schema: fallback_output_schema,
             ephemeral: config.ephemeral,
             history_mode,
+            vellux_enabled: config.vellux.enabled,
+            headless_cfg: config.vellux.headless.clone(),
+            prevalidated_budget: prevalidated_headless_budget,
+            model_name: effective_model_name,
         },
         event_processor,
         bound_output,
@@ -1596,8 +1699,41 @@ struct ExecTurn {
     turn_id: String,
     follow_goals: bool,
     pending_review: Option<Turn>,
+    is_review: bool,
+    output_schema: Option<Value>,
     ephemeral: bool,
     history_mode: ThreadHistoryMode,
+    vellux_enabled: bool,
+    headless_cfg: vellux_core::VelluxHeadlessConfig,
+    prevalidated_budget: Option<(Option<f64>, vellux_core::HeadlessBudgetLedger)>,
+    model_name: String,
+}
+
+/// Conservative USD per-1M token pricing table `(input_usd_per_1m, output_usd_per_1m)` for known
+/// OpenAI model families. Returns `None` for unknown or non-OpenAI custom models so
+/// `--max-budget-usd` fails fast whenever pricing cannot be verified.
+fn known_model_pricing_per_million(model: &str) -> Option<(f64, f64)> {
+    let m = model.trim().to_ascii_lowercase();
+    let is_known_openai_family = m == "gpt-5"
+        || m.starts_with("gpt-5-")
+        || m.starts_with("gpt-5.")
+        || m == "gpt-4.1"
+        || m.starts_with("gpt-4.1-")
+        || m == "gpt-4o"
+        || m.starts_with("gpt-4o-")
+        || m == "o3"
+        || m.starts_with("o3-")
+        || m == "o4-mini"
+        || m.starts_with("o4-mini-")
+        || m.starts_with("codex-");
+    if !is_known_openai_family {
+        return None;
+    }
+    if m.contains("-mini") || m.contains("-nano") {
+        Some((0.25, 2.0))
+    } else {
+        Some((2.5, 10.0))
+    }
 }
 
 // Goal notifications can overtake earlier turn boundaries in the app-server listener.
@@ -1644,9 +1780,33 @@ async fn finish_turn(
         turn_id: mut task_id,
         follow_goals,
         mut pending_review,
+        is_review,
+        output_schema,
         ephemeral: thread_ephemeral,
         history_mode,
+        vellux_enabled,
+        headless_cfg,
+        prevalidated_budget,
+        mut model_name,
     } = turn;
+    let mut model_pricing = known_model_pricing_per_million(&model_name);
+    let (max_budget_usd, mut headless_ledger) = match prevalidated_budget {
+        Some((usd, ledger)) => (usd, Some(ledger)),
+        None => (None, None),
+    };
+    let mut fallback_policy = if vellux_enabled {
+        vellux_core::FallbackModelPolicy::new(headless_cfg.fallback_models.clone())
+    } else {
+        vellux_core::FallbackModelPolicy::new(Vec::new())
+    };
+    let mut headless_terminal_status: Option<vellux_core::HeadlessTerminalStatus> = None;
+    let mut tool_side_effects_seen = false;
+    let mut seen_turn_ids: std::collections::HashSet<String> =
+        std::collections::HashSet::from([task_id.clone()]);
+    let mut observed_turns: u32 = 1;
+    let mut invocation_tokens: u64 = 0;
+    let mut invocation_estimated_usd: f64 = 0.0;
+    let mut prev_total_usage: Option<(i64, i64, i64)> = None;
     let root_turn_id = task_id.clone();
     let mut goal = GoalUpdates::default();
     // The server can decline an automatic turn without changing the active goal.
@@ -1735,6 +1895,31 @@ async fn finish_turn(
                         if start.turn.root_turn_id.as_deref() != Some(root_turn_id.as_str()) {
                             break;
                         }
+                        if vellux_enabled && seen_turn_ids.insert(start.turn.id.clone()) {
+                            observed_turns = observed_turns.saturating_add(1);
+                            if let Some(max_turns) = headless_cfg.max_turns
+                                && observed_turns > max_turns
+                            {
+                                event_processor.process_warning(format!(
+                                    "vellux headless: error_max_turns ({observed_turns} > {max_turns})"
+                                ));
+                                headless_terminal_status =
+                                    Some(vellux_core::HeadlessTerminalStatus::ErrorMaxTurns);
+                                let _ = send_request_with_response::<TurnInterruptResponse>(
+                                    &client,
+                                    ClientRequest::TurnInterrupt {
+                                        request_id: request_ids.next(),
+                                        params: TurnInterruptParams {
+                                            thread_id: primary_thread_id_for_requests.clone(),
+                                            turn_id: start.turn.id.clone(),
+                                        },
+                                    },
+                                    "turn/interrupt",
+                                )
+                                .await;
+                                break;
+                            }
+                        }
                         task_id.clone_from(&start.turn.id);
                         goal_turn_deadline = None;
                     }
@@ -1746,12 +1931,189 @@ async fn finish_turn(
                     }
                     continue;
                 }
+                if let ServerNotification::ItemCompleted(item) = &notification
+                    && matches!(
+                        item.item.payload,
+                        ThreadItemPayload::CommandExecution { .. }
+                            | ThreadItemPayload::FileChange { .. }
+                            | ThreadItemPayload::McpToolCall { .. }
+                    )
+                {
+                    tool_side_effects_seen = true;
+                }
+
+                if vellux_enabled
+                    && let ServerNotification::TurnStarted(start) = &notification
+                    && start.thread_id == primary_thread_id_for_requests
+                    && seen_turn_ids.insert(start.turn.id.clone())
+                {
+                    observed_turns = observed_turns.saturating_add(1);
+                    if let Some(max_turns) = headless_cfg.max_turns
+                        && observed_turns > max_turns
+                    {
+                        event_processor.process_warning(format!(
+                            "vellux headless: error_max_turns ({observed_turns} > {max_turns})"
+                        ));
+                        headless_terminal_status =
+                            Some(vellux_core::HeadlessTerminalStatus::ErrorMaxTurns);
+                        let _ = send_request_with_response::<TurnInterruptResponse>(
+                            &client,
+                            ClientRequest::TurnInterrupt {
+                                request_id: request_ids.next(),
+                                params: TurnInterruptParams {
+                                    thread_id: primary_thread_id_for_requests.clone(),
+                                    turn_id: start.turn.id.clone(),
+                                },
+                            },
+                            "turn/interrupt",
+                        )
+                        .await;
+                        break;
+                    }
+                }
+
+                if vellux_enabled
+                    && let ServerNotification::ThreadTokenUsageUpdated(usage) = &notification
+                    && usage.thread_id == primary_thread_id_for_requests
+                {
+                    let total = &usage.token_usage.total;
+                    let total_tuple = (
+                        total.input_tokens.max(0),
+                        total.output_tokens.max(0),
+                        total.total_tokens.max(0),
+                    );
+                    if !seen_turn_ids.contains(&usage.turn_id) {
+                        // Historical usage notification from a turn prior to this invocation:
+                        // record baseline only without charging current invocation budgets.
+                        prev_total_usage = Some(total_tuple);
+                    } else {
+                        let last = &usage.token_usage.last;
+                        let (delta_in, delta_out, delta_total) = match prev_total_usage {
+                            None => {
+                                // On a resumed thread without a prior historical snapshot, if
+                                // `total > last`, pre-invocation tokens exist; still avoid
+                                // charging if `total` has not advanced yet.
+                                if total.total_tokens > last.total_tokens {
+                                    (
+                                        last.input_tokens.max(0),
+                                        last.output_tokens.max(0),
+                                        last.total_tokens.max(0),
+                                    )
+                                } else {
+                                    total_tuple
+                                }
+                            }
+                            Some((prev_in, prev_out, prev_all)) => (
+                                (total_tuple.0 - prev_in).max(0),
+                                (total_tuple.1 - prev_out).max(0),
+                                (total_tuple.2 - prev_all).max(0),
+                            ),
+                        };
+                        prev_total_usage = Some(total_tuple);
+                        invocation_tokens = invocation_tokens
+                            .saturating_add(u64::try_from(delta_total).unwrap_or(0));
+                        if let Some((in_rate, out_rate)) = model_pricing {
+                            invocation_estimated_usd += (delta_in as f64 * in_rate
+                                + delta_out as f64 * out_rate)
+                                / 1_000_000.0;
+                        }
+                        let token_limit_hit = headless_cfg
+                            .max_tokens
+                            .is_some_and(|limit| invocation_tokens > limit);
+                        let usd_limit_hit = max_budget_usd
+                            .is_some_and(|limit| invocation_estimated_usd > limit);
+                        if token_limit_hit || usd_limit_hit {
+                            if let Some(ledger) = headless_ledger.as_mut() {
+                                ledger.stop_admitting();
+                            }
+                            event_processor.process_warning(format!(
+                                "vellux headless: error_max_budget_usd (tokens={invocation_tokens}, est_usd={invocation_estimated_usd:.4})"
+                            ));
+                            headless_terminal_status =
+                                Some(vellux_core::HeadlessTerminalStatus::ErrorMaxBudgetUsd);
+                            let _ = send_request_with_response::<TurnInterruptResponse>(
+                                &client,
+                                ClientRequest::TurnInterrupt {
+                                    request_id: request_ids.next(),
+                                    params: TurnInterruptParams {
+                                        thread_id: primary_thread_id_for_requests.clone(),
+                                        turn_id: task_id.clone(),
+                                    },
+                                },
+                                "turn/interrupt",
+                            )
+                            .await;
+                            break;
+                        }
+                    }
+                }
+
                 if let ServerNotification::Error(payload) = &notification {
                     if payload.thread_id == primary_thread_id_for_requests
                         && payload.turn_id == task_id
                         && !payload.will_retry
                     {
-                        error_seen = true;
+                        if is_review {
+                            error_seen = true;
+                        } else {
+                            let failure_phase = if tool_side_effects_seen {
+                                vellux_core::RequestFailurePhase::AfterToolSideEffects
+                            } else {
+                                vellux_core::RequestFailurePhase::BeforeAcceptance
+                            };
+                            match fallback_policy.next_fallback(failure_phase, false) {
+                                vellux_core::FallbackDecision::SwitchToModel(next_model) => {
+                                    let next_pricing = known_model_pricing_per_million(&next_model);
+                                    if max_budget_usd.is_some() && next_pricing.is_none() {
+                                        event_processor.process_warning(format!(
+                                            "vellux headless: cannot switch to fallback model `{next_model}` under --max-budget-usd because its pricing is unknown"
+                                        ));
+                                        error_seen = true;
+                                        continue;
+                                    }
+                                    if let Some(max_turns) = headless_cfg.max_turns
+                                        && observed_turns >= max_turns
+                                    {
+                                        event_processor.process_warning(format!(
+                                            "vellux headless: error_max_turns (fallback prevented at {observed_turns}/{max_turns})"
+                                        ));
+                                        headless_terminal_status =
+                                            Some(vellux_core::HeadlessTerminalStatus::ErrorMaxTurns);
+                                        break;
+                                    }
+                                    event_processor.process_warning(format!(
+                                        "vellux headless: switching from `{model_name}` to fallback model `{next_model}`"
+                                    ));
+                                    if let Ok(resp) = send_request_with_response::<TurnStartResponse>(
+                                        &client,
+                                        ClientRequest::TurnStart {
+                                            request_id: request_ids.next(),
+                                            params: TurnStartParams {
+                                                thread_id: primary_thread_id_for_requests.clone(),
+                                                model: Some(next_model.clone()),
+                                                output_schema: output_schema.clone(),
+                                                ..TurnStartParams::default()
+                                            },
+                                        },
+                                        "turn/start",
+                                    )
+                                    .await
+                                    {
+                                        model_name = next_model;
+                                        model_pricing = next_pricing;
+                                        if seen_turn_ids.insert(resp.turn.id.clone()) {
+                                            observed_turns = observed_turns.saturating_add(1);
+                                        }
+                                        task_id = resp.turn.id;
+                                        continue;
+                                    }
+                                    error_seen = true;
+                                }
+                                _ => {
+                                    error_seen = true;
+                                }
+                            }
+                        }
                     }
                 } else if let ServerNotification::TurnCompleted(payload) = &notification
                     && payload.thread_id == primary_thread_id_for_requests
@@ -1801,6 +2163,7 @@ async fn finish_turn(
                         && !error.will_retry
                         && let Some(mut turn) = pending_review.take()
                     {
+                        error_seen = true;
                         let _ = event_processor.process_server_notification(notification);
                         turn.status = codex_app_server_protocol::TurnStatus::Failed;
                         notification =
@@ -1859,10 +2222,16 @@ async fn finish_turn(
     if let Err(err) = client.shutdown().await {
         warn!("in-process app-server shutdown failed: {err}");
     }
-    // An interrupt may have cut off a completed turn's last event. Do not
-    // report success or overwrite the last-message file in that case.
-    if !(event_processor.output().truncated() || goal.active && error_seen) {
+    // An interrupt or headless limit abort may have cut off a completed turn's
+    // last event. Do not report success or overwrite the last-message file.
+    if !(event_processor.output().truncated()
+        || goal.active && error_seen
+        || headless_terminal_status.is_some())
+    {
         event_processor.print_final_output(bound_output)?;
+    }
+    if let Some(status) = headless_terminal_status {
+        std::process::exit(i32::from(status.exit_code()));
     }
     if error_seen || event_processor.output().truncated() {
         std::process::exit(1);

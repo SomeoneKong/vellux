@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Migration helpers for importing external-agent configuration into Codex.
 
 mod config_values;
@@ -55,6 +56,7 @@ use mcp::external_agent_project_config_file;
 use mcp::parse_env_placeholder;
 pub use memory::ExternalMemoryFile;
 pub use memory::discover_external_memory_files;
+pub use memory::discover_external_memory_files_without_sessions;
 pub use rewrite::RewriteProfile;
 pub use service::DetectedConnectorCandidate;
 pub use service::DetectedConnectorSource;

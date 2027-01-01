@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use codex_protocol::MemoryVersion;
 use std::sync::Arc;
 use std::time::Duration;
@@ -49,7 +50,6 @@ use codex_state::ExternalAgentConfigImportFailureRecord;
 use codex_state::ExternalAgentConfigImportSuccessRecord;
 use codex_thread_store::ThreadStore;
 use std::collections::BTreeMap;
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use super::protocol::completed_notification;
@@ -127,37 +127,45 @@ impl ExternalAgentConfigRequestProcessor {
         &self,
         params: ExternalAgentConfigDetectParams,
     ) -> Result<ExternalAgentConfigDetectResponse, JSONRPCErrorError> {
+        let fallback_cwd = params
+            .cwds
+            .as_deref()
+            .and_then(|cwds| cwds.first())
+            .map(PathBuf::as_path);
         let (include_memory, memory_version) = self.memory_import_settings().await;
+        let uses_project_memory = self.uses_project_memory(fallback_cwd).await;
         let migration_service = self
             .migration_service
             .with_migration_source(params.migration_source.as_deref())
             .with_memory_version(memory_version);
         let default_session_import_limits = ExternalAgentSessionImportLimits::default();
+        // Permanent product boundary: never scan external `.jsonl` session histories.
         let migration_service =
             migration_service.with_session_import_limits(ExternalAgentSessionImportLimits {
                 max_age: params
                     .max_session_age_days
                     .map(|days| Duration::from_secs(u64::from(days) * 24 * 60 * 60))
                     .unwrap_or(default_session_import_limits.max_age),
-                max_sessions: params
-                    .max_sessions
-                    .map(|max_sessions| max_sessions as usize)
-                    .unwrap_or(default_session_import_limits.max_sessions),
+                max_sessions: 0,
             });
         let options = ExternalAgentConfigDetectOptions {
             include_home: params.include_home,
-            include_memory,
+            include_memory: include_memory && !uses_project_memory,
             cwds: params.cwds,
         };
-        let items = migration_service
+        let mut items = migration_service
             .detect(options)
             .await
             .map_err(|err| internal_error(err.to_string()))?;
-        let sessions = items
-            .iter()
-            .filter_map(|item| item.details.as_ref())
-            .flat_map(|details| details.sessions.iter().cloned())
-            .collect::<Vec<_>>();
+        // Permanent product boundary: exclude session history and `.claude/agents/*.md -> .toml` migration.
+        items.retain(|item| {
+            !matches!(
+                item.item_type,
+                codex_external_agent_migration::ExternalAgentConfigMigrationItemType::Subagents
+                    | codex_external_agent_migration::ExternalAgentConfigMigrationItemType::Sessions
+            )
+        });
+        let sessions = Vec::new();
         let (connector_names_by_source_path, connectors) =
             detected_session_connectors(&migration_service, &sessions);
         record_detected_session_connectors(
@@ -178,14 +186,34 @@ impl ExternalAgentConfigRequestProcessor {
         request_id: ConnectionRequestId,
         params: ExternalAgentConfigImportParams,
     ) -> Result<(), JSONRPCErrorError> {
+        let fallback_cwd = params
+            .migration_items
+            .iter()
+            .find_map(|item| item.cwd.as_deref());
         let (include_memory, memory_version) = self.memory_import_settings().await;
+        let uses_project_memory = self.uses_project_memory(fallback_cwd).await;
         if params
             .migration_items
             .iter()
             .any(|item| item.item_type == ExternalAgentConfigMigrationItemType::Memory)
-            && !include_memory
         {
-            return Err(invalid_request("external agent memory import is disabled"));
+            if uses_project_memory {
+                return Err(invalid_request(
+                    "external agent memory migration into ~/.codex/memories/ is disabled while memory_mode = \"cc_project\"",
+                ));
+            }
+            if !include_memory {
+                return Err(invalid_request("external agent memory import is disabled"));
+            }
+        }
+        if params
+            .migration_items
+            .iter()
+            .any(|item| item.item_type == ExternalAgentConfigMigrationItemType::Subagents)
+        {
+            return Err(invalid_request(
+                "external agent `.claude/agents/*.md` subagent prompt migration into `.codex/agents/*.toml` is permanently disabled",
+            ));
         }
         if params.migration_items.iter().any(|item| {
             item.item_type == ExternalAgentConfigMigrationItemType::Memory
@@ -201,10 +229,13 @@ impl ExternalAgentConfigRequestProcessor {
         let import_id = Uuid::new_v4().to_string();
         let analytics_source = params.source.clone().unwrap_or_default();
         let provider_id = params.provider_id.clone();
+        let mut limits = ExternalAgentSessionImportLimits::default();
+        limits.max_sessions = 0;
         let migration_service = self
             .migration_service
             .with_migration_source(params.migration_source.as_deref())
-            .with_memory_version(memory_version);
+            .with_memory_version(memory_version)
+            .with_session_import_limits(limits);
         let needs_runtime_refresh = migration_items_need_runtime_refresh(&params.migration_items);
         let has_migration_items = !params.migration_items.is_empty();
         let has_plugin_imports = params.migration_items.iter().any(|item| {
@@ -360,6 +391,14 @@ impl ExternalAgentConfigRequestProcessor {
         Ok(())
     }
 
+    async fn uses_project_memory(&self, fallback_cwd: Option<&std::path::Path>) -> bool {
+        self.config_manager
+            .load_latest_config(fallback_cwd.map(std::path::Path::to_path_buf))
+            .await
+            .map(|config| config.vellux.uses_project_memory())
+            .unwrap_or(true)
+    }
+
     async fn memory_import_settings(&self) -> (bool, MemoryVersion) {
         let config = match self
             .config_manager
@@ -456,7 +495,7 @@ impl ExternalAgentConfigRequestProcessor {
     fn validate_pending_session_imports(
         &self,
         params: &ExternalAgentConfigImportParams,
-        migration_service: &ExternalAgentConfigService,
+        _migration_service: &ExternalAgentConfigService,
     ) -> (Vec<CoreSessionMigration>, Option<CoreImportItemResult>) {
         let sessions = params
             .migration_items
@@ -483,41 +522,17 @@ impl ExternalAgentConfigRequestProcessor {
             "Validate session imports".to_string(),
             /*cwd*/ None,
         );
-        let mut selected_session_paths = HashSet::new();
-        let mut selected_sessions = Vec::new();
         for session in sessions {
-            let canonical_path =
-                match migration_service.external_agent_session_source_path(&session.path) {
-                    Ok(Some(canonical_path)) => canonical_path,
-                    Ok(None) => {
-                        record_import_error(
-                            &mut item_result,
-                            "session_missing",
-                            Some("session_not_detected"),
-                            format!(
-                                "external agent session was not detected for import: {}",
-                                session.path.display()
-                            ),
-                            Some(session.path.display().to_string()),
-                        );
-                        continue;
-                    }
-                    Err(err) => {
-                        record_import_error(
-                            &mut item_result,
-                            "session_source_path",
-                            Some("failed_to_resolve_session_source_path"),
-                            err.to_string(),
-                            Some(session.path.display().to_string()),
-                        );
-                        continue;
-                    }
-                };
-            if selected_session_paths.insert(canonical_path) {
-                selected_sessions.push(session);
-            }
+            record_import_error(
+                &mut item_result,
+                "session_import_disabled",
+                Some("vellux_forbids_external_session_jsonl"),
+                "External agent `.jsonl` session history import is permanently disabled."
+                    .to_string(),
+                Some(session.path.display().to_string()),
+            );
         }
-        (selected_sessions, Some(item_result))
+        (Vec::new(), Some(item_result))
     }
 
     async fn import_external_agent_config(

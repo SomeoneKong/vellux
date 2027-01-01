@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -92,12 +93,21 @@ impl QueuedItem {
         self,
         trace: Option<W3cTraceContext>,
     ) -> WithTurnExtensionData<TurnInputRequest> {
+        let turn_trigger = if self
+            .responsesapi_client_metadata
+            .as_ref()
+            .is_some_and(|meta| meta.contains_key("vellux_channel_server"))
+        {
+            Some("vellux_external_channel".to_string())
+        } else {
+            Some("queue".to_string())
+        };
         let request = TurnInputRequest::new(self.input)
             .with_responses_metadata(self.responsesapi_client_metadata)
             .with_trace(trace)
             .on_start(TurnStartOptions {
                 client_turn_id: self.client_turn_id,
-                turn_trigger: Some("queue".to_string()),
+                turn_trigger,
                 ..Default::default()
             });
         QueuedDaybreak::attach(request, self.daybreak)
@@ -572,6 +582,22 @@ impl QueuedItemService {
                 tracing::warn!(%queued_item_id, "discarding non-user queued input");
                 self.delete_locked(thread_id, queued_item_id).await?;
                 continue;
+            }
+            let has_channel_attribution = item
+                .responsesapi_client_metadata
+                .as_ref()
+                .is_some_and(|meta| meta.contains_key("vellux_channel_server"));
+            let thread_config = thread.config().await;
+            if thread_config.vellux.enabled
+                && !thread_config.vellux.channels.allow_unattributed_queue_wakeup
+                && !has_channel_attribution
+            {
+                tracing::info!(
+                    %thread_id,
+                    %queued_item_id,
+                    "deferring unattributed queue item for manual claim because allow_unattributed_queue_wakeup is disabled"
+                );
+                return Ok(());
             }
 
             let has_saved_choice = item.daybreak.is_some();

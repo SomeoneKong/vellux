@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 mod memory;
 pub(crate) mod plugins;
 pub(crate) mod sessions;
@@ -63,6 +64,7 @@ impl ExternalAgentConfigService {
                 &self.codex_home,
                 &self.external_agent_home,
                 self.memory_version,
+                self.session_import_limits.max_sessions > 0,
             )
             .unwrap_or_else(|err| {
                 // A partial memory scan could mistake unreadable projects for deleted projects.
@@ -405,7 +407,7 @@ impl ExternalAgentConfigService {
             }
         }
 
-        if scope.is_home() {
+        if scope.is_home() && self.session_import_limits.max_sessions > 0 {
             let sessions = self.source.recent_sessions(
                 &self.external_agent_home,
                 &self.codex_home,

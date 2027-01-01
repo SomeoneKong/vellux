@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Approval modal rendering and decision routing for high-risk operations.
 //!
 //! This module presents command, patch, permission and MCP elicitation requests
@@ -322,7 +323,7 @@ impl ApprovalOverlay {
             ApprovalRequest::McpElicitation(request) => (
                 elicitation_options(approval_keymap, request.has_required_fields),
                 format!(
-                    "Codex cannot display this form from {}.",
+                    "Vellux cannot display this form from {}.",
                     crate::app_server_approval_conversions::mcp_server_label(
                         &request.server_name,
                         request.environment_id.as_deref()
@@ -956,7 +957,7 @@ fn exec_options(
                 shortcuts: keymap.deny.clone(),
             }),
             CommandExecutionApprovalDecision::Cancel => Some(ApprovalOption {
-                label: "No, and tell Codex what to do differently".to_string(),
+                label: "No, and tell Vellux what to do differently".to_string(),
                 decision: ApprovalDecision::Command(CommandExecutionApprovalDecision::Cancel),
                 shortcuts: keymap.decline.clone(),
             }),
@@ -1075,7 +1076,7 @@ fn patch_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
             shortcuts: keymap.approve_for_session.clone(),
         },
         ApprovalOption {
-            label: "No, and tell Codex what to do differently".to_string(),
+            label: "No, and tell Vellux what to do differently".to_string(),
             decision: ApprovalDecision::FileChange(FileChangeApprovalDecision::Cancel),
             shortcuts: keymap.decline.clone(),
         },
@@ -1923,7 +1924,7 @@ mod tests {
                 "Yes, just this once".to_string(),
                 "Yes, and allow this host for this conversation".to_string(),
                 "Yes, and allow this host in the future".to_string(),
-                "No, and tell Codex what to do differently".to_string(),
+                "No, and tell Vellux what to do differently".to_string(),
             ]
         );
     }
@@ -1948,7 +1949,7 @@ mod tests {
             vec![
                 "Yes, proceed".to_string(),
                 "Yes, and don't ask again for this command in this session".to_string(),
-                "No, and tell Codex what to do differently".to_string(),
+                "No, and tell Vellux what to do differently".to_string(),
             ]
         );
     }
@@ -1981,7 +1982,7 @@ mod tests {
             labels,
             vec![
                 "Yes, proceed".to_string(),
-                "No, and tell Codex what to do differently".to_string(),
+                "No, and tell Vellux what to do differently".to_string(),
             ]
         );
     }

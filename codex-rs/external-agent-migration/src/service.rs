@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use crate::config_values::is_empty_toml_table;
 use crate::config_values::merge_missing_mcp_servers;
 use crate::config_values::merge_missing_toml_values;
@@ -421,6 +422,7 @@ impl ExternalAgentConfigService {
                             self.state_db.as_ref(),
                             self.memory_version,
                             selected_memory,
+                            self.session_import_limits.max_sessions > 0,
                         )
                         .await?;
                         emit_migration_metric(

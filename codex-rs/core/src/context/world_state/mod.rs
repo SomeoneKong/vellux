@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 mod additional_context;
 mod agents_md;
 mod apps_instructions;
@@ -21,6 +22,7 @@ mod realtime;
 pub(crate) mod test_support;
 mod tools;
 mod top_level_tools;
+mod vellux_instructions;
 
 use crate::AgentSessionReader;
 use crate::context::ContextualUserFragment;
@@ -90,6 +92,7 @@ pub(crate) use tools::NamespaceFormat;
 pub(crate) use tools::ToolsState;
 pub(crate) use top_level_tools::IncrementalToolsUpdate;
 pub(crate) use top_level_tools::TopLevelToolsState;
+pub(crate) use vellux_instructions::VelluxInstructionsState;
 
 /// One contribution to model context and its placement policy.
 pub(crate) struct WorldStateUpdate {

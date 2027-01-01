@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 //! Registry of model providers supported by Codex.
 //!
 //! Providers can be defined in two places:
@@ -239,6 +240,10 @@ pub struct ModelProviderInfo {
     /// Whether this provider supports the standalone web-search endpoint.
     #[serde(default)]
     pub supports_standalone_web_search: bool,
+    /// Whether to compress eligible JSON POST request bodies with `zstd`
+    /// (`Content-Encoding: zstd`) for this provider.
+    #[serde(default)]
+    pub enable_request_compression: bool,
     /// Runtime-only opt-in for internal metadata, independent of the destination check.
     /// This cannot be loaded from or written to serialized provider configuration.
     #[serde(skip)]
@@ -625,6 +630,7 @@ other non-default provider fields are not supported"
             requires_openai_auth: true,
             supports_websockets: true,
             supports_standalone_web_search: true,
+            enable_request_compression: false,
             capabilities: None,
             project_id: None,
             location: None,
@@ -669,6 +675,7 @@ other non-default provider fields are not supported"
             requires_openai_auth: false,
             supports_websockets: false,
             supports_standalone_web_search: false,
+            enable_request_compression: false,
             capabilities: None,
             project_id: None,
             location: None,
@@ -710,6 +717,7 @@ other non-default provider fields are not supported"
             requires_openai_auth: false,
             supports_websockets: false,
             supports_standalone_web_search: false,
+            enable_request_compression: false,
             project_id: None,
             location: None,
             credential_file: None,
@@ -967,6 +975,7 @@ pub fn create_oss_provider_with_base_url(base_url: &str, wire_api: WireApi) -> M
         requires_openai_auth: false,
         supports_websockets: false,
         supports_standalone_web_search: false,
+        enable_request_compression: false,
         capabilities: None,
         project_id: None,
         location: None,

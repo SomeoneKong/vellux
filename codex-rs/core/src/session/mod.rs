@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 pub(crate) mod startup;
 
 use crate::McpRefreshReason;
@@ -277,7 +278,7 @@ pub(crate) use executor_discovery::SkipExecutorCapabilityDiscovery;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
 mod guardian_checkpoint;
-mod handlers;
+pub(crate) mod handlers;
 pub(crate) mod inject;
 mod reasoning_effort;
 pub(crate) mod submission;
@@ -2006,7 +2007,9 @@ impl Session {
     pub(crate) async fn get_prompt_base_instructions(&self) -> BaseInstructions {
         let config = self.get_config().await;
         let instructions = self.get_base_instructions().await;
-        if !config.update_plan_enabled
+        let update_plan_active =
+            config.update_plan_enabled && !config.vellux.uses_cc_task_graph();
+        if !update_plan_active
             && config.model_catalog.is_none()
             && matches!(
                 instructions.provenance,
@@ -2578,6 +2581,10 @@ impl Session {
                 commit.configuration.windows_sandbox_level,
             );
         }
+        crate::tools::handlers::vellux_tools::sync_peer_inbox_approval_policy(
+            self.thread_id,
+            commit.configuration.step_settings.approval_policy.value(),
+        );
         self.emit_config_changed_contributors(previous_config.as_ref(), new_config.as_ref());
         if refresh_network_proxy {
             self.refresh_managed_network_proxy_for_current_permission_profile()
@@ -3058,6 +3065,48 @@ impl Session {
             return;
         }
         crate::agent::turn_metrics::record_terminal_event(turn_context, &msg);
+        match &msg {
+            EventMsg::TurnStarted(_) => {
+                crate::tools::handlers::vellux_tools::update_peer_inbox_status(self, "busy");
+            }
+            EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_) => {
+                crate::tools::handlers::vellux_tools::update_peer_inbox_status(self, "idle");
+            }
+            _ => {}
+        }
+        if turn_context.config.vellux.uses_hooks() {
+            let mapped_hook = match &msg {
+                EventMsg::UserMessage(_) => Some((vellux_core::VelluxHookEvent::UserPromptSubmit, "UserPromptSubmit")),
+                EventMsg::TurnComplete(c) if c.error.is_none() => Some((vellux_core::VelluxHookEvent::Stop, "Stop")),
+                EventMsg::TurnComplete(_) => Some((vellux_core::VelluxHookEvent::StopFailure, "StopFailure")),
+                EventMsg::TurnAborted(_) => Some((vellux_core::VelluxHookEvent::Interrupt, "Interrupt")),
+                EventMsg::ContextCompacted(_) => Some((vellux_core::VelluxHookEvent::PostCompact, "PostCompact")),
+                EventMsg::ExecApprovalRequest(_) | EventMsg::ApplyPatchApprovalRequest(_) => {
+                    Some((vellux_core::VelluxHookEvent::PermissionRequest, "PermissionRequest"))
+                }
+                EventMsg::ElicitationRequest(_) => Some((vellux_core::VelluxHookEvent::Elicitation, "Elicitation")),
+                EventMsg::CollabAgentSpawnEnd(_) => Some((vellux_core::VelluxHookEvent::SubagentStart, "SubagentStart")),
+                EventMsg::CollabCloseEnd(_) => Some((vellux_core::VelluxHookEvent::SubagentStop, "SubagentStop")),
+                _ => None,
+            };
+            if let Some((hook_event, label)) = mapped_hook {
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook_ref(
+                    self,
+                    None,
+                    turn_context.config.codex_home.as_path(),
+                    turn_context.config.cwd.as_path(),
+                    hook_event,
+                    label,
+                    &turn_context.sub_id,
+                    serde_json::json!({
+                        "event": label,
+                        "turn_id": turn_context.sub_id,
+                        "thread_id": self.thread_id.to_string(),
+                    }),
+                )
+                .await;
+            }
+        }
         if let Some((item_id, started_at_ms)) = msg.guardian_command_start() {
             // The client can see the command before execution. Keep its first start
             // for the canonical lifecycle events that will be saved in history.
@@ -3963,6 +4012,10 @@ impl Session {
         }
 
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        let _peer_wait = crate::tools::handlers::vellux_tools::enter_peer_inbox_waiting(
+            self,
+            "permission prompt",
+        );
         self.send_event(turn_context, EventMsg::ExecApprovalRequest(request))
             .await;
         let Ok((decision, command)) = (&mut prompt.reply).await else {
@@ -4026,6 +4079,10 @@ impl Session {
             grant_root,
         });
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        let _peer_wait = crate::tools::handlers::vellux_tools::enter_peer_inbox_waiting(
+            self,
+            "permission prompt",
+        );
         self.send_event(turn_context, event).await;
         rx_approve
             .await
@@ -4177,6 +4234,10 @@ impl Session {
             cwd: Some(cwd.clone().into()),
         });
         let _user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        let _peer_wait = crate::tools::handlers::vellux_tools::enter_peer_inbox_waiting(
+            self,
+            "permission prompt",
+        );
         self.send_event(turn_context, event).await;
         tokio::select! {
             biased;
@@ -4231,10 +4292,15 @@ impl Session {
             .turn_metadata_state
             .mark_user_input_requested_during_turn();
         let user_wait = self.start_user_wait_timing(turn_context, user_wait_owner.as_deref());
+        let peer_wait = crate::tools::handlers::vellux_tools::enter_peer_inbox_waiting(
+            self,
+            "input needed",
+        );
         prompt.reply_id = Some(registration.id);
         self.send_event(turn_context, EventMsg::RequestUserInput(prompt))
             .await;
         let mut accepted = registration.recv(self, |p| &p.questions).await?;
+        drop(peer_wait);
         drop(user_wait);
         drop(elicitation);
         if let Some(recording) = accepted.recording.take() {
@@ -6951,6 +7017,21 @@ impl Session {
             metadata.content_item_kinds = Some(vec![ContentItemKind(
                 codex_history::HEARTBEAT_CONTENT_KIND.to_owned(),
             )]);
+        } else if metadata.origin == codex_history::UserInputOrigin::NonUserAutomated
+            && let ResponseItem::Message {
+                content,
+                internal_chat_message_metadata_passthrough,
+                ..
+            } = &mut response_item
+            && !content.is_empty()
+        {
+            let kinds = vec![
+                ContentItemKind(codex_history::NON_USER_AUTOMATED_CONTENT_KIND.to_owned());
+                content.len()
+            ];
+            internal_chat_message_metadata_passthrough
+                .get_or_insert_with(Default::default)
+                .content_item_kinds = Some(kinds);
         }
         let envelope = ResponseItemEnvelope {
             item: response_item,

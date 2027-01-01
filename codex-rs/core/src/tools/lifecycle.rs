@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 use std::sync::Arc;
 
 use codex_extension_api::CommandStartInput;
@@ -151,6 +152,24 @@ pub(crate) async fn notify_tool_aborted(
         tool_name,
         source,
         ToolCallOutcome::Aborted,
+    )
+    .await;
+}
+
+pub(crate) async fn notify_tool_blocked(
+    session: &Session,
+    turn: &TurnContext,
+    call_id: &str,
+    tool_name: &ToolName,
+    source: ToolCallSource,
+) {
+    notify_tool_finish_parts(
+        session,
+        turn,
+        call_id,
+        tool_name,
+        source,
+        ToolCallOutcome::Blocked,
     )
     .await;
 }

@@ -1,3 +1,4 @@
+// Modified by Vellux (https://github.com/SomeoneKong/vellux)
 mod auth_status;
 mod bounded_stdio_transport;
 mod elicitation_client_service;
@@ -78,7 +79,11 @@ pub use enterprise_oauth_login::EnterpriseOAuthLoginHandle;
 pub use enterprise_oauth_login::EnterpriseOAuthLoginRequest;
 pub use enterprise_oauth_login::delete_enterprise_oauth_tokens;
 pub use enterprise_oauth_login::perform_enterprise_oauth_login_return_url;
+pub use event_notification_transport::CLAUDE_CHANNEL_NOTIFICATION_METHOD;
+pub use event_notification_transport::CLAUDE_CHANNEL_PERMISSION_METHOD;
 pub use event_notification_transport::EventNotificationReceiver;
+pub use event_notification_transport::is_claude_channel_notification;
+pub use event_notification_transport::subscribe_claude_channel_notifications;
 pub use http_client_adapter::StreamableHttpRedirectMode;
 pub use http_headers::with_http_headers_helper;
 pub use http_request_auth::AuthProviderResolver;
