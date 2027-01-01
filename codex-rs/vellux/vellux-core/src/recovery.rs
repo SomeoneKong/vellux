@@ -38,10 +38,33 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
+fn canonicalize_existing_prefix(path: &Path) -> PathBuf {
+    if let Ok(resolved) = dunce::canonicalize(path) {
+        return resolved;
+    }
+    let mut suffix = Vec::new();
+    let mut cur = path;
+    while let Some(parent) = cur.parent() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if let Ok(resolved_parent) = dunce::canonicalize(parent) {
+            let mut out = resolved_parent;
+            for part in suffix.into_iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        cur = parent;
+    }
+    path.to_path_buf()
+}
+
 /// Normalizes a filesystem path into a canonical forward-slash string for stable cross-platform hashing.
 #[must_use]
 pub fn normalize_path_for_hash(path: &Path) -> String {
-    let resolved = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let resolved = canonicalize_existing_prefix(path);
     let raw = resolved.to_string_lossy().replace('\\', "/");
     let trimmed = raw.trim_end_matches('/');
     #[cfg(windows)]
@@ -258,6 +281,17 @@ mod tests {
         RecoveryStore::save_atomic(&path, &state)?;
         let loaded: RuntimeStateFile = RecoveryStore::load_or_default(&path)?;
         assert_eq!(loaded, state);
+        Ok(())
+    }
+
+    #[test]
+    fn normalize_path_for_hash_canonicalizes_existing_parent_for_missing_child()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let root_norm = normalize_path_for_hash(dir.path());
+        let missing_child = dir.path().join("nested").join("design.md");
+        let child_norm = normalize_path_for_hash(&missing_child);
+        assert_eq!(child_norm, format!("{root_norm}/nested/design.md"));
         Ok(())
     }
 }

@@ -85,7 +85,7 @@ jobs:
     name: Build (${{ matrix.target }})
     needs: validate-tag
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     strategy:
       fail-fast: false
       matrix:
@@ -109,9 +109,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           sudo apt-get update -y
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential pkg-config libssl-dev libcap-dev libasound2-dev libdbus-1-dev binutils
+            build-essential clang lld pkg-config libssl-dev libcap-dev libasound2-dev libdbus-1-dev binutils
 
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -131,6 +132,8 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: codex-rs
         shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "none"
         run: |
           set -euo pipefail
           cargo build --release --locked -p codex-bwrap --bin bwrap
@@ -144,23 +147,28 @@ jobs:
         if: runner.os != 'Windows'
         working-directory: codex-rs
         shell: bash
+        env:
+          CARGO_PROFILE_RELEASE_DEBUG: "none"
         run: |
           set -euo pipefail
-          cargo build --release --locked \
-            -p codex-cli --bin vellux \
-            -p codex-code-mode-host --bin codex-code-mode-host
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export RUSTFLAGS="-C link-arg=-fuse-ld=lld"
+            export CARGO_BUILD_JOBS=2
+          fi
+          cargo build --release --locked -p codex-cli --bin vellux
+          cargo build --release --locked -p codex-code-mode-host --bin codex-code-mode-host
 
       - name: Build vellux and helper binaries (Windows)
         if: runner.os == 'Windows'
         working-directory: codex-rs
         shell: pwsh
         env:
+          CARGO_PROFILE_RELEASE_DEBUG: "none"
           LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
         run: |
-          cargo build --release --locked `
-            -p codex-cli --bin vellux `
-            -p codex-code-mode-host --bin codex-code-mode-host `
-            -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner
+          cargo build --release --locked -p codex-cli --bin vellux
+          cargo build --release --locked -p codex-code-mode-host --bin codex-code-mode-host
+          cargo build --release --locked -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner
 
       - name: Smoke test and package archive (Unix)
         if: runner.os != 'Windows'

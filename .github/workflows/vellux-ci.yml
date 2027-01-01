@@ -95,6 +95,11 @@ jobs:
         with:
           workspaces: "codex-rs -> target"
 
+      - name: Set up verified rusty_v8 artifacts
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: x86_64-unknown-linux-gnu
+
       - name: Verify config.schema.json matches ConfigToml
         run: cargo test --locked -p codex-core --lib config_schema_matches_fixture
 
