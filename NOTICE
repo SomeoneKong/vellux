@@ -1,6 +1,23 @@
 OpenAI Codex
-Copyright 2025 OpenAI
+Copyright 2025 OpenAI
 
 This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
 Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
+
+This project includes Windows PTY code derived from [WezTerm](https://github.com/wezterm/wezterm), licensed under the MIT license.
+Copyright (c) 2018-Present Wez Furlong
+
+Linux binary distributions bundle [bubblewrap](https://github.com/containers/bubblewrap) (`codex-resources/bwrap`),
+licensed under LGPL-2.0-or-later (see `codex-rs/vendor/bubblewrap/COPYING` and `licenses/bubblewrap-LGPL-2.0.txt`).
+
+Full third-party license notices are included in THIRD_PARTY_NOTICES.md.
+
+Vellux modifications
+Copyright 2026 someonekong
+
+This repository is a derivative work based on OpenAI Codex (Apache-2.0),
+extended with Vellux crates, runtime integrations, CI workflows, and documentation.
+Modified upstream source files carry file-level modification notices; generated or
+non-commentable data files (such as Cargo.lock, config.schema.json, and tooltips.txt)
+are modified as part of the Vellux derivative release.
