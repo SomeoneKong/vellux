@@ -1,0 +1,286 @@
+name: Vellux Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  validate-tag:
+    name: Validate release tag
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.validate.outputs.tag }}
+      asset_tag: ${{ steps.validate.outputs.asset_tag }}
+      version: ${{ steps.validate.outputs.version }}
+      expected_semver: ${{ steps.validate.outputs.expected_semver }}
+      is_prerelease: ${{ steps.validate.outputs.is_prerelease }}
+      commit_sha: ${{ steps.validate.outputs.commit_sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate SemVer tag and VELLUX_VERSION / VELLUX_SEMVER constants
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          semver_re='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-((0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*))?\+codex\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ ! "$tag" =~ $semver_re ]]; then
+            echo "::error::Tag '$tag' must match v<VELLUX_VERSION>+codex.<CODEX_COMPAT_VERSION> (e.g. v1.0.0+codex.0.179.0)."
+            exit 1
+          fi
+
+          ver_file="codex-rs/vellux/vellux-core/src/version.rs"
+          code_version="$(sed -nE 's/^pub const VELLUX_VERSION: &str = "([^"]+)";/\1/p' "$ver_file")"
+          codex_compat="$(sed -nE 's/^pub const CODEX_COMPAT_VERSION: &str = "([^"]+)";/\1/p' "$ver_file")"
+          code_semver="$(sed -nE 's/^pub const VELLUX_SEMVER: &str = "([^"]+)";/\1/p' "$ver_file")"
+
+          if [[ -z "$code_version" || -z "$codex_compat" || -z "$code_semver" ]]; then
+            echo "::error::Failed to parse version constants from $ver_file"
+            exit 1
+          fi
+          expected_semver="${code_version}+codex.${codex_compat}"
+          if [[ "$code_semver" != "$expected_semver" ]]; then
+            echo "::error::VELLUX_SEMVER '$code_semver' does not match expected '$expected_semver'."
+            exit 1
+          fi
+          expected_tag="v${expected_semver}"
+          if [[ "$tag" != "$expected_tag" ]]; then
+            echo "::error::Tag '$tag' does not match expected '$expected_tag'."
+            exit 1
+          fi
+
+          # GitHub Release asset uploads sanitize '+' in filenames; use '-' in archive filenames so
+          # downloaded assets match SHA256SUMS.txt verbatim.
+          asset_tag="v${code_version}-codex.${codex_compat}"
+
+          is_prerelease="false"
+          if [[ "$code_version" == *-* ]]; then
+            is_prerelease="true"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "asset_tag=$asset_tag" >> "$GITHUB_OUTPUT"
+          echo "version=$code_version" >> "$GITHUB_OUTPUT"
+          echo "expected_semver=$expected_semver" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${GITHUB_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Validated release tag $tag (asset_tag=$asset_tag, VELLUX_SEMVER=$expected_semver, prerelease=$is_prerelease, commit=${GITHUB_SHA})"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: validate-tag
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            archive: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libcap-dev libasound2-dev libdbus-1-dev binutils
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "codex-rs -> target"
+
+      - name: Set up verified rusty_v8 artifacts
+        uses: ./.github/actions/setup-rusty-v8
+        with:
+          target: ${{ matrix.target }}
+
+      - name: Build bundled bwrap and export digest (Linux)
+        if: runner.os == 'Linux'
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p codex-bwrap --bin bwrap
+          bwrap_bin="target/release/bwrap"
+          strip --strip-debug --strip-unneeded "$bwrap_bin"
+          digest="$(sha256sum "$bwrap_bin" | awk '{print $1}')"
+          echo "CODEX_BWRAP_SHA256=${digest}" >> "$GITHUB_ENV"
+          echo "Built bundled bwrap with sha256:${digest}"
+
+      - name: Build vellux and helper binaries (Unix)
+        if: runner.os != 'Windows'
+        working-directory: codex-rs
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked \
+            -p codex-cli --bin vellux \
+            -p codex-code-mode-host --bin codex-code-mode-host
+
+      - name: Build vellux and helper binaries (Windows)
+        if: runner.os == 'Windows'
+        working-directory: codex-rs
+        shell: pwsh
+        env:
+          LIBSQLITE3_FLAGS: SQLITE_DISABLE_INTRINSIC
+        run: |
+          cargo build --release --locked `
+            -p codex-cli --bin vellux `
+            -p codex-code-mode-host --bin codex-code-mode-host `
+            -p codex-windows-sandbox --bin codex-windows-sandbox-setup --bin codex-command-runner
+
+      - name: Smoke test and package archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          ASSET_TAG: ${{ needs.validate-tag.outputs.asset_tag }}
+          EXPECTED_SEMVER: ${{ needs.validate-tag.outputs.expected_semver }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          bin="codex-rs/target/release/vellux"
+          host_bin="codex-rs/target/release/codex-code-mode-host"
+          version_out="$("$bin" --version)"
+          echo "Binary version: $version_out"
+          if [[ "$version_out" != "vellux ${EXPECTED_SEMVER}" ]]; then
+            echo "::error::Unexpected --version output: '$version_out' (expected 'vellux ${EXPECTED_SEMVER}')"
+            exit 1
+          fi
+          "$bin" --vellux-info
+
+          stage="dist/vellux-${ASSET_TAG}-${TARGET}"
+          mkdir -p "$stage"
+          cp "$bin" "$stage/vellux"
+          cp "$host_bin" "$stage/codex-code-mode-host"
+          chmod +x "$stage/vellux" "$stage/codex-code-mode-host"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            mkdir -p "$stage/codex-resources" "$stage/licenses"
+            cp "codex-rs/target/release/bwrap" "$stage/codex-resources/bwrap"
+            chmod +x "$stage/codex-resources/bwrap"
+            cp "codex-rs/vendor/bubblewrap/COPYING" "$stage/licenses/bubblewrap-LGPL-2.0.txt"
+          fi
+          cp LICENSE NOTICE THIRD_PARTY_NOTICES.md README.md README.zh-CN.md SECURITY.md "$stage/"
+          tar -C dist -czf "dist/vellux-${ASSET_TAG}-${TARGET}.tar.gz" "vellux-${ASSET_TAG}-${TARGET}"
+
+      - name: Smoke test and package archive (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          ASSET_TAG: ${{ needs.validate-tag.outputs.asset_tag }}
+          EXPECTED_SEMVER: ${{ needs.validate-tag.outputs.expected_semver }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bin = "codex-rs\target\release\vellux.exe"
+          $versionOut = (& $bin --version)
+          Write-Host "Binary version: $versionOut"
+          if ($versionOut -ne "vellux $($env:EXPECTED_SEMVER)") {
+            throw "Unexpected --version output: '$versionOut' (expected 'vellux $($env:EXPECTED_SEMVER)')"
+          }
+          & $bin --vellux-info
+
+          $stage = "dist\vellux-$($env:ASSET_TAG)-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $bin (Join-Path $stage "vellux.exe")
+          Copy-Item "codex-rs\target\release\codex-code-mode-host.exe" (Join-Path $stage "codex-code-mode-host.exe")
+          Copy-Item "codex-rs\target\release\codex-windows-sandbox-setup.exe" (Join-Path $stage "codex-windows-sandbox-setup.exe")
+          Copy-Item "codex-rs\target\release\codex-command-runner.exe" (Join-Path $stage "codex-command-runner.exe")
+          Copy-Item LICENSE, NOTICE, THIRD_PARTY_NOTICES.md, README.md, README.zh-CN.md, SECURITY.md $stage
+          Compress-Archive -Path $stage -DestinationPath "dist\vellux-$($env:ASSET_TAG)-$($env:TARGET).zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/vellux-${{ needs.validate-tag.outputs.asset_tag }}-${{ matrix.target }}.${{ matrix.archive }}
+
+  publish:
+    name: Publish GitHub Release
+    needs: [validate-tag, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Re-verify remote tag still points to built commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          EXPECTED_SHA: ${{ needs.validate-tag.outputs.commit_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          encoded_tag="${TAG//+/%2B}"
+          ref_json="$(gh api "repos/${GH_REPO}/git/ref/tags/${encoded_tag}")"
+          obj_type="$(jq -r '.object.type' <<< "$ref_json")"
+          obj_sha="$(jq -r '.object.sha' <<< "$ref_json")"
+          if [[ "$obj_type" == "tag" ]]; then
+            actual_sha="$(gh api "repos/${GH_REPO}/git/tags/${obj_sha}" --jq '.object.sha')"
+          else
+            actual_sha="$obj_sha"
+          fi
+          if [[ "$actual_sha" != "$EXPECTED_SHA" ]]; then
+            echo "::error::Remote tag '$TAG' now points to '$actual_sha' instead of built commit '$EXPECTED_SHA'; aborting publish."
+            exit 1
+          fi
+          echo "Verified remote tag $TAG dereferences to built commit $actual_sha"
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        shell: bash
+        run: |
+          set -euo pipefail
+          LC_ALL=C sha256sum vellux-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate-tag.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate-tag.outputs.is_prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          flags=(--repo "$GH_REPO" --verify-tag --title "Vellux ${TAG}" --generate-notes)
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$TAG" dist/vellux-* dist/SHA256SUMS.txt "${flags[@]}"

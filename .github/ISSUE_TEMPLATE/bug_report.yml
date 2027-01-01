@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a bug in Vellux
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove any API keys, tokens, or sensitive paths before submitting.
+        For security vulnerabilities, use GitHub Security Advisories instead of a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Vellux version
+      description: Output of `vellux --version` and `vellux --vellux-info`
+      placeholder: "vellux 1.0.0+codex.0.179.0"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating System
+      placeholder: "Ubuntu 24.04 / macOS 15 arm64 / Windows 11 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug, expected behavior, and minimal reproduction steps.
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Relevant `[vellux]` configuration (redacted)
+      description: Optional excerpt from `~/.codex/config.toml` (redact keys/URLs) or `vellux doctor --json` output.
+      render: toml

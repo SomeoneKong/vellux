@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability (Private)
+    url: https://github.com/SomeoneKong/vellux/security/advisories/new
+    about: Privately report security issues in Vellux instead of opening a public issue.
+  - name: Upstream OpenAI Codex Issues
+    url: https://github.com/openai/codex/issues
+    about: Issues unrelated to Vellux extensions that originate in upstream OpenAI Codex.

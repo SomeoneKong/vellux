@@ -1,0 +1,107 @@
+name: Vellux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+
+jobs:
+  vellux-crates:
+    name: Crates (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: codex-rs
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "codex-rs -> target"
+
+      - name: Clippy (vellux crates)
+        run: >-
+          cargo clippy --locked
+          -p vellux-core -p vellux-channels -p vellux-rules -p vellux-memory
+          -p vellux-agents -p vellux-tools -p vellux-cli
+          --all-targets -- -D warnings
+
+      - name: Test (vellux crates)
+        run: >-
+          cargo test --locked
+          -p vellux-core -p vellux-channels -p vellux-rules -p vellux-memory
+          -p vellux-agents -p vellux-tools -p vellux-cli
+
+  vellux-integration:
+    name: Integration & Schema Check (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: codex-rs
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Linux build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev libcap-dev libasound2-dev libdbus-1-dev
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "codex-rs -> target"
+
+      - name: Verify config.schema.json matches ConfigToml
+        run: cargo test --locked -p codex-core --lib config_schema_matches_fixture
+
+      - name: Check codex-tui, vellux, code-mode-host, and bwrap
+        run: >-
+          cargo check --locked
+          -p codex-tui
+          -p codex-cli --bin vellux
+          -p codex-code-mode-host --bin codex-code-mode-host
+          -p codex-bwrap --bin bwrap
