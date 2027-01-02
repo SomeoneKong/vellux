@@ -779,6 +779,17 @@ impl TurnRequestProcessor {
 
         let turn_has_input = !params.input.is_empty();
         let input = if let Some(tool_output) = params.tool_output {
+            // Reserve internal Vellux timeline event items so external `turn/start.toolOutput`
+            // submissions cannot spoof internal cards or claim `first_user_item_id`.
+            let coerced_kind = if tool_output.kind.is_none()
+                && tool_output.namespace.as_deref()
+                    == Some(codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE)
+                && tool_output.name == codex_protocol::vellux_card::VELLUX_EVENT_NAME
+            {
+                Some(FunctionCallOutputKind::ToolResult)
+            } else {
+                tool_output.kind
+            };
             let item = ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: None,
@@ -791,12 +802,12 @@ impl TurnRequestProcessor {
                 internal_chat_message_metadata_passthrough: None,
             };
             validate_response_item_image_urls(std::slice::from_ref(&item))?;
-            if tool_output.retain || tool_output.kind.is_some() {
+            if tool_output.retain || coerced_kind.is_some() {
                 TurnInput::AnnotatedResponseItem(AnnotatedResponseItem {
                     item,
                     annotations: ResponseItemAnnotations {
                         retain: tool_output.retain,
-                        kind: tool_output.kind,
+                        kind: coerced_kind,
                     },
                 })
             } else {

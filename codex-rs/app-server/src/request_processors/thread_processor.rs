@@ -321,9 +321,12 @@ fn merge_persisted_resume_metadata(
     request_overrides: &mut Option<HashMap<String, serde_json::Value>>,
     typesafe_overrides: &mut ConfigOverrides,
     persisted_metadata: &ThreadMetadata,
-) {
-    let has_model_override =
-        has_model_resume_override(request_overrides.as_ref(), typesafe_overrides);
+) -> bool {
+    let has_model_override = has_model_resume_override(
+        request_overrides.as_ref(),
+        typesafe_overrides,
+        Some(persisted_metadata.model_provider.as_str()),
+    );
 
     // Model and reasoning overrides do not imply a provider change.
     if typesafe_overrides.model_provider.is_none()
@@ -335,7 +338,7 @@ fn merge_persisted_resume_metadata(
     }
 
     if has_model_override {
-        return;
+        return true;
     }
 
     typesafe_overrides.model = persisted_metadata.model.clone();
@@ -346,6 +349,8 @@ fn merge_persisted_resume_metadata(
             serde_json::Value::String(reasoning_effort.to_string()),
         );
     }
+
+    false
 }
 
 fn normalize_thread_list_cwd_filters(
@@ -375,14 +380,25 @@ fn normalize_thread_list_cwd_filters(
 fn has_model_resume_override(
     request_overrides: Option<&HashMap<String, serde_json::Value>>,
     typesafe_overrides: &ConfigOverrides,
+    persisted_model_provider: Option<&str>,
 ) -> bool {
+    let has_provider_override = match typesafe_overrides.model_provider.as_deref() {
+        Some(requested) => {
+            persisted_model_provider.is_none_or(|persisted| persisted != requested)
+        }
+        None => request_overrides
+            .and_then(|overrides| overrides.get("model_provider"))
+            .is_some_and(|value| {
+                value
+                    .as_str()
+                    .is_none_or(|requested| persisted_model_provider != Some(requested))
+            }),
+    };
     typesafe_overrides.model.is_some()
-        || typesafe_overrides.model_provider.is_some()
+        || has_provider_override
         || request_overrides.is_some_and(|overrides| {
-            overrides.contains_key("model") || overrides.contains_key("model_provider")
+            overrides.contains_key("model") || overrides.contains_key("model_reasoning_effort")
         })
-        || request_overrides
-            .is_some_and(|overrides| overrides.contains_key("model_reasoning_effort"))
 }
 
 fn has_permission_override(
@@ -4605,8 +4621,6 @@ impl ThreadRequestProcessor {
             })?;
             typesafe_overrides.approval_policy = Some(approval_policy);
         }
-        let has_explicit_model_resume_override =
-            has_model_resume_override(request_overrides.as_ref(), &typesafe_overrides);
         let persisted_model_settings = latest_persisted_model_settings(&thread_history);
         let has_override = |key| {
             request_overrides
@@ -4624,7 +4638,7 @@ impl ThreadRequestProcessor {
             }
             InitialHistory::New | InitialHistory::Cleared | InitialHistory::Forked(_) => None,
         };
-        let persisted_metadata = self
+        let (persisted_metadata, has_explicit_model_resume_override) = self
             .load_and_apply_persisted_resume_metadata(
                 &thread_history,
                 persisted_settings.as_ref(),
@@ -4973,9 +4987,11 @@ impl ThreadRequestProcessor {
         persisted_settings: Option<&PersistedResumeSettings>,
         request_overrides: &mut Option<HashMap<String, serde_json::Value>>,
         typesafe_overrides: &mut ConfigOverrides,
-    ) -> Option<ThreadMetadata> {
+    ) -> (Option<ThreadMetadata>, bool) {
         let InitialHistory::Resumed(resumed_history) = thread_history else {
-            return None;
+            let has_override =
+                has_model_resume_override(request_overrides.as_ref(), typesafe_overrides, None);
+            return (None, has_override);
         };
         if let Some(persisted_settings) = persisted_settings {
             if typesafe_overrides.approval_policy.is_none() {
@@ -4994,14 +5010,27 @@ impl ThreadRequestProcessor {
                 typesafe_overrides,
             );
         }
-        let state_db_ctx = self.state_db.clone()?;
-        let persisted_metadata = state_db_ctx
+        let Some(state_db_ctx) = self.state_db.clone() else {
+            let has_override =
+                has_model_resume_override(request_overrides.as_ref(), typesafe_overrides, None);
+            return (None, has_override);
+        };
+        let Some(persisted_metadata) = state_db_ctx
             .get_thread(resumed_history.conversation_id)
             .await
             .ok()
-            .flatten()?;
-        merge_persisted_resume_metadata(request_overrides, typesafe_overrides, &persisted_metadata);
-        Some(persisted_metadata)
+            .flatten()
+        else {
+            let has_override =
+                has_model_resume_override(request_overrides.as_ref(), typesafe_overrides, None);
+            return (None, has_override);
+        };
+        let has_override = merge_persisted_resume_metadata(
+            request_overrides,
+            typesafe_overrides,
+            &persisted_metadata,
+        );
+        (Some(persisted_metadata), has_override)
     }
 
     #[expect(

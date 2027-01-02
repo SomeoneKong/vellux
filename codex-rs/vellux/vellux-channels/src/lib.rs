@@ -50,6 +50,7 @@ pub use uds_inbox::resolve_peer_target;
 pub use uds_inbox::resolve_sessions_dir;
 pub use uds_inbox::send_uds_status_receipt;
 pub use uds_inbox::send_uds_user_message;
+pub use uds_inbox::send_uds_user_message_with_id;
 pub use uds_inbox::start_uds_inbox;
 pub use vellux_core::ChannelBindingEpoch;
 pub use vellux_core::InputProvenance;

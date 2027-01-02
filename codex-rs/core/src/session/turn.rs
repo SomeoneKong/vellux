@@ -56,7 +56,10 @@ use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_recording::Recording;
+use crate::session::turn_recording::UnrecordedMailGuard;
+use crate::session::turn_recording::clear_mailbox_wake_opening_eligibility;
 use crate::session::turn_recording::run_hooks_and_record_input_entries;
+use crate::session::turn_recording::run_hooks_and_record_input_entries_with_guard;
 use crate::session::turn_recording::turn_input_has_uploaded_audio_file;
 use crate::session::turn_recording::unsupported_uploaded_audio_error;
 use crate::skills::emit_explicit_skill_invocations;
@@ -636,6 +639,7 @@ pub(crate) async fn run_turn(
         } else {
             Vec::new()
         };
+        let mut pending_mail_guard = UnrecordedMailGuard::from_entries(&sess, &pending_input);
 
         // A tool continuation may have unread subscribed posts even without review mail.
         // A compaction retry keeps its original inputs and leaves new posts unread.
@@ -739,17 +743,18 @@ pub(crate) async fn run_turn(
             Some(Ok(step)) => Arc::clone(&step.settings.model_info),
             _ => turn_context.capture_current_model_info(),
         };
-        if run_hooks_and_record_input_entries(
+        let recorded_pending = Box::pin(run_hooks_and_record_input_entries_with_guard(
             &sess,
             &turn_context,
             &input_model,
             /*initial_input*/ None,
             &pending_input,
             Recording::Live(PersistContext::SteeredUserInput),
-        )
-        .await?
-        .blocked
-        {
+            Some(&mut pending_mail_guard),
+        ))
+        .await?;
+        clear_mailbox_wake_opening_eligibility(&turn_context);
+        if recorded_pending.blocked {
             break;
         }
 

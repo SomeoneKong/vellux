@@ -550,9 +550,13 @@ impl Session {
             cyber_access_program: start_options.cyber_access_program,
             daybreak_admission: triggered.then_some(daybreak_admission).flatten(),
         };
+        let has_mailbox_wake = self.input_queue.has_pending_mailbox_items();
         let turn_context = self
             .new_turn_with_configuration(sub_id, configuration, options)
             .await;
+        if has_mailbox_wake {
+            crate::session::turn_recording::grant_mailbox_wake_opening_eligibility(&turn_context);
+        }
         if let Some(trigger) = start_options.turn_trigger {
             turn_context.turn_metadata_state.set_turn_trigger(trigger);
         }
@@ -994,6 +998,7 @@ impl Session {
         }
         if cleared_active_turn || recheck_deferred_mail {
             self.maybe_start_turn_for_pending_work().await;
+            crate::tools::handlers::vellux_tools::notify_deferred_queued_mail_if_needed(self).await;
         }
         ControlFlow::Break(())
     }
@@ -1222,6 +1227,7 @@ impl Session {
         }
         if interrupted {
             self.maybe_start_turn_for_pending_work().await;
+            crate::tools::handlers::vellux_tools::notify_deferred_queued_mail_if_needed(self).await;
         }
     }
 }

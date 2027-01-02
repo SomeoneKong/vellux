@@ -393,6 +393,59 @@ impl InputQueue {
         pending.drain(..).collect()
     }
 
+    /// Selectively removes and returns only Vellux-card notifications from the mailbox,
+    /// leaving all native inter-agent communications intact in their original order.
+    pub(crate) fn drain_vellux_mailbox_items(&self) -> Vec<PendingMailboxCommunication> {
+        let mut pending = self.lock_mailbox();
+        let mut extracted = Vec::new();
+        let mut remaining = VecDeque::with_capacity(pending.len());
+        while let Some(mail) = pending.pop_front() {
+            if mail.communication.vellux_card().is_some() {
+                extracted.push(mail);
+            } else {
+                remaining.push_back(mail);
+            }
+        }
+        *pending = remaining;
+        extracted
+    }
+
+    /// Re-queues unread communications at the front of the mailbox in their original order.
+    pub(super) fn requeue_unread_communications(&self, items: Vec<crate::PendingAgentMessage>) {
+        if items.is_empty() {
+            return;
+        }
+        let mut pending = self.lock_mailbox();
+        for communication in items.into_iter().rev() {
+            pending.push_front(PendingMailboxCommunication::new(
+                communication,
+                TurnStartOptions::default(),
+            ));
+        }
+        self.notify_mailbox();
+    }
+
+    /// Returns any queued Vellux cards that have not yet emitted a deferred-queue notice,
+    /// marking them as notified so each queued message notifies at most once.
+    pub(crate) fn take_unnotified_vellux_mailbox_cards(
+        &self,
+    ) -> Vec<(
+        codex_protocol::vellux_card::VelluxCard,
+        Option<vellux_core::ChannelBindingEpoch>,
+    )> {
+        let mut pending = self.lock_mailbox();
+        let mut out = Vec::new();
+        for mail in pending.iter_mut() {
+            if !mail.communication.queued_notice_sent
+                && let Some(card) = mail.communication.vellux_card().cloned()
+            {
+                mail.communication.queued_notice_sent = true;
+                out.push((card, mail.communication.channel_binding_epoch().cloned()));
+            }
+        }
+        out
+    }
+
     pub(crate) fn pending_wake_options(&self) -> Option<TurnStartOptions> {
         // Controller mail never triggers a turn. Leave it for the session that takes delivery.
         let mails = self.lock_mailbox();
@@ -464,7 +517,7 @@ impl InputQueue {
         let results: Vec<_> = pending_input
             .into_iter()
             .filter_map(|entry| match entry.input {
-                TurnInput::InterAgentCommunication(message) => message.into_unread_result(),
+                TurnInput::InterAgentCommunication(message) => message.into_requeueable_unread(),
                 _ => None,
             })
             .collect();

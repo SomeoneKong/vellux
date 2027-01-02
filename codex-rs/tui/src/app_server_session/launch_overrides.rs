@@ -27,6 +27,19 @@ pub(crate) fn launch_value<'a>(layers: &'a ConfigLayerStack, key: &str) -> Optio
     is_launch_source(&layer.name).then(|| &layer.config[key])
 }
 
+/// Returns `key` only when the winning config layer comes from explicit CLI session flags
+/// (`--model`, `-c ...`), excluding profile files so resuming under `--profile` preserves
+/// the thread's saved model and reasoning effort by default.
+pub(crate) fn session_flag_value<'a>(
+    layers: &'a ConfigLayerStack,
+    key: &str,
+) -> Option<&'a toml::Value> {
+    let layer = layers
+        .layers_high_to_low()
+        .find(|layer| layer.config.get(key).is_some())?;
+    matches!(&layer.name, ConfigLayerSource::SessionFlags).then(|| &layer.config[key])
+}
+
 pub(crate) struct LaunchOverrides {
     pub(super) service_tier: Option<Option<String>>,
     pub(super) model: Option<String>,

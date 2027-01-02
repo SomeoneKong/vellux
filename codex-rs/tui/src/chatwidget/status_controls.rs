@@ -236,12 +236,14 @@ impl ChatWidget {
                         .find(|preset| preset.model == model)
                         .map(|preset| preset.default_reasoning_effort)
                 });
-        let configured_reasoning_effort =
-            if self.cloud_picker_selection.is_none() && !self.side_conversation_active() {
-                self.config.model_reasoning_effort.clone()
-            } else {
-                None
-            };
+        let configured_reasoning_effort = if !self.thread_settings_confirmed
+            && self.cloud_picker_selection.is_none()
+            && !self.side_conversation_active()
+        {
+            self.config.model_reasoning_effort.clone()
+        } else {
+            None
+        };
         let reasoning_effort_override = Some(
             self.accepted_reasoning_effort()
                 .or(configured_reasoning_effort)
@@ -436,6 +438,34 @@ impl ChatWidget {
             .map(|remaining| (100 - remaining).clamp(0, 100))
     }
 
+    pub(super) fn status_line_vellux_context(&self) -> Option<String> {
+        if self.token_usage_pending {
+            return None;
+        }
+        let used = self
+            .token_info
+            .as_ref()
+            .map(|info| info.last_token_usage.tokens_in_context_window())
+            .unwrap_or(0)
+            .max(0);
+        let window = self.status_line_context_window_size().filter(|&w| w > 0);
+        let compact = self
+            .config
+            .model_auto_compact_token_limit
+            .filter(|&c| c > 0);
+        let used_k = format_tokens_in_k(used);
+        Some(match (compact, window) {
+            (Some(c), Some(w)) if c < w => format!(
+                "Context {used_k}/{} ({})",
+                format_tokens_in_k(c),
+                format_tokens_in_k(w)
+            ),
+            (_, Some(w)) => format!("Context {used_k}/{}", format_tokens_in_k(w)),
+            (Some(c), None) => format!("Context {used_k}/{}", format_tokens_in_k(c)),
+            (None, None) => format!("Context {used_k}"),
+        })
+    }
+
     pub(super) fn status_line_total_usage(&self) -> TokenUsage {
         self.token_info
             .as_ref()
@@ -460,5 +490,42 @@ impl ChatWidget {
             None | Some(ReasoningEffortConfig::None) => "default".to_string(),
             Some(effort) => effort.as_str().to_string(),
         }
+    }
+}
+
+fn format_tokens_in_k(tokens: i64) -> String {
+    let clamped = tokens.max(0);
+    if clamped == 0 {
+        return "0K".to_string();
+    }
+    if clamped < 10_000 {
+        let tenths = (clamped + 50) / 100;
+        let whole = tenths / 10;
+        let frac = tenths % 10;
+        if frac == 0 {
+            format!("{whole}K")
+        } else {
+            format!("{whole}.{frac}K")
+        }
+    } else {
+        format!("{}K", (i128::from(clamped) + 500) / 1_000)
+    }
+}
+
+#[cfg(test)]
+mod vellux_context_tests {
+    use super::*;
+
+    #[test]
+    fn format_tokens_in_k_uses_k_units_without_percentage() {
+        assert_eq!(format_tokens_in_k(0), "0K");
+        assert_eq!(format_tokens_in_k(500), "0.5K");
+        assert_eq!(format_tokens_in_k(1_240), "1.2K");
+        assert_eq!(format_tokens_in_k(10_000), "10K");
+        assert_eq!(format_tokens_in_k(180_400), "180K");
+        assert_eq!(format_tokens_in_k(500_000), "500K");
+        assert_eq!(format_tokens_in_k(828_400), "828K");
+        assert_eq!(format_tokens_in_k(i64::MAX), "9223372036854776K");
+        assert_eq!(format_tokens_in_k(1_000_000), "1000K");
     }
 }

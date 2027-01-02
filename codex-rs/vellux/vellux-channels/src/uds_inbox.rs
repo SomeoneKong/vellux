@@ -65,6 +65,8 @@ pub enum UdsInboxError {
     Json(#[from] serde_json::Error),
     #[error("local UDS transport is unsupported on this platform: {0}")]
     UnsupportedPlatform(String),
+    #[error("cross-session send cancelled before frame was written")]
+    CancelledBeforeWrite,
 }
 
 /// Wire-compatible session metadata record stored in `<sessions_dir>/<pid>.json`.
@@ -862,6 +864,40 @@ pub async fn send_uds_user_message(
     body: &str,
     hop_chain: &[String],
 ) -> Result<UdsSendResult, UdsInboxError> {
+    send_uds_user_message_with_id(
+        sessions_dir,
+        target_socket,
+        target_token,
+        sender_socket,
+        sender_name,
+        sender_mode,
+        body,
+        hop_chain,
+        Uuid::new_v4().to_string(),
+        None,
+    )
+    .await
+}
+
+/// Sends a CC-compatible user message with a caller-supplied `msg_id` (allowing owner
+/// registration before wire write) and optional pre-write cancellation. Once `write_all`
+/// begins, cancellation is not honoured so post-write flush/linger completes cleanly.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_uds_user_message_with_id(
+    sessions_dir: &Path,
+    target_socket: &str,
+    target_token: &str,
+    sender_socket: Option<&str>,
+    sender_name: Option<&str>,
+    sender_mode: Option<&str>,
+    body: &str,
+    hop_chain: &[String],
+    msg_id: String,
+    cancel: Option<&CancellationToken>,
+) -> Result<UdsSendResult, UdsInboxError> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(UdsInboxError::CancelledBeforeWrite);
+    }
     validate_local_socket_path(target_socket)?;
     let from_addr = sender_socket.map(format_uds_address);
     let mut next_chain = hop_chain.to_vec();
@@ -880,7 +916,6 @@ pub async fn send_uds_user_message(
         &next_chain,
         body,
     );
-    let msg_id = Uuid::new_v4().to_string();
     let frame = OutboundUserFrame {
         frame_type: "user".to_string(),
         msg_id: msg_id.clone(),
@@ -917,7 +952,7 @@ pub async fn send_uds_user_message(
         });
     }
 
-    write_uds_payload(target_socket, wire.as_bytes()).await?;
+    write_uds_payload_cancellable(target_socket, wire.as_bytes(), cancel).await?;
     Ok(UdsSendResult {
         msg_id,
         to_token: target_token.to_string(),
@@ -965,21 +1000,46 @@ pub async fn send_uds_status_receipt(
 
 #[cfg(unix)]
 async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), UdsInboxError> {
+    write_uds_payload_cancellable(target_socket, payload, None).await
+}
+
+#[cfg(unix)]
+async fn write_uds_payload_cancellable(
+    target_socket: &str,
+    payload: &[u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<(), UdsInboxError> {
     use tokio::io::AsyncWriteExt;
     use tokio::net::UnixStream;
 
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(UdsInboxError::CancelledBeforeWrite);
+    }
     let meta = std::fs::symlink_metadata(target_socket)?;
     if meta.file_type().is_symlink() {
         return Err(UdsInboxError::SymlinkRejected(target_socket.to_string()));
     }
-    let mut stream = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(target_socket))
-        .await
-        .map_err(|_| {
+    let connect_fut = tokio::time::timeout(Duration::from_secs(5), UnixStream::connect(target_socket));
+    let mut stream = if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            _ = token.cancelled() => return Err(UdsInboxError::CancelledBeforeWrite),
+            res = connect_fut => res
+                .map_err(|_| {
+                    UdsInboxError::Io(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!("timed out connecting to {target_socket}"),
+                    ))
+                })??,
+        }
+    } else {
+        connect_fut.await.map_err(|_| {
             UdsInboxError::Io(std::io::Error::new(
                 std::io::ErrorKind::TimedOut,
                 format!("timed out connecting to {target_socket}"),
             ))
-        })??;
+        })??
+    };
 
     if let Ok(cred) = stream.peer_cred() {
         let expected_uid = current_uid();
@@ -990,23 +1050,46 @@ async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), Ud
             )));
         }
     }
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(UdsInboxError::CancelledBeforeWrite);
+    }
 
+    // Commit point: once frame bytes are written and flushed, return immediately so callers
+    // can emit outbound audit records without blocking on macOS post-flush linger.
     stream.write_all(payload).await?;
     stream.flush().await?;
     #[cfg(target_os = "macos")]
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    {
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = stream.shutdown().await;
+        });
+    }
+    #[cfg(not(target_os = "macos"))]
     let _ = stream.shutdown().await;
     Ok(())
 }
 
 #[cfg(windows)]
 async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), UdsInboxError> {
+    write_uds_payload_cancellable(target_socket, payload, None).await
+}
+
+#[cfg(windows)]
+async fn write_uds_payload_cancellable(
+    target_socket: &str,
+    payload: &[u8],
+    cancel: Option<&CancellationToken>,
+) -> Result<(), UdsInboxError> {
     use tokio::io::AsyncWriteExt;
     use tokio::net::windows::named_pipe::ClientOptions;
 
     const ERROR_PIPE_BUSY: i32 = 231;
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut client = loop {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            return Err(UdsInboxError::CancelledBeforeWrite);
+        }
         match ClientOptions::new().open(target_socket) {
             Ok(pipe) => break pipe,
             Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
@@ -1016,11 +1099,22 @@ async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), Ud
                         format!("timed out connecting to named pipe {target_socket}"),
                     )));
                 }
-                tokio::time::sleep(Duration::from_millis(25)).await;
+                if let Some(token) = cancel {
+                    tokio::select! {
+                        biased;
+                        _ = token.cancelled() => return Err(UdsInboxError::CancelledBeforeWrite),
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                    }
+                } else {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
             }
             Err(err) => return Err(UdsInboxError::Io(err)),
         }
     };
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(UdsInboxError::CancelledBeforeWrite);
+    }
 
     client.write_all(payload).await?;
     client.flush().await?;
@@ -1028,7 +1122,16 @@ async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), Ud
 }
 
 #[cfg(not(any(unix, windows)))]
-async fn write_uds_payload(target_socket: &str, _payload: &[u8]) -> Result<(), UdsInboxError> {
+async fn write_uds_payload(target_socket: &str, payload: &[u8]) -> Result<(), UdsInboxError> {
+    write_uds_payload_cancellable(target_socket, payload, None).await
+}
+
+#[cfg(not(any(unix, windows)))]
+async fn write_uds_payload_cancellable(
+    target_socket: &str,
+    _payload: &[u8],
+    _cancel: Option<&CancellationToken>,
+) -> Result<(), UdsInboxError> {
     Err(UdsInboxError::UnsupportedPlatform(format!(
         "local peer inbox send to `{target_socket}` is unsupported on this platform"
     )))

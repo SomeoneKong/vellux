@@ -350,76 +350,99 @@ pub(crate) fn new_info_event(message: String, hint: Option<String>) -> PlainHist
     PlainHistoryCell { lines }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CrossSessionDirection {
-    Sent,
-    Received,
-    Notice,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CrossSessionMessageCell {
-    direction: CrossSessionDirection,
-    peer: String,
-    body: String,
+    card: codex_protocol::vellux_card::VelluxCard,
+}
+
+impl CrossSessionMessageCell {
+    pub(crate) fn from_card(card: codex_protocol::vellux_card::VelluxCard) -> Self {
+        Self {
+            card: codex_protocol::vellux_card::VelluxCard {
+                kind: card.kind,
+                label: sanitize_terminal_text(card.label.trim().into()).into_owned(),
+                body: sanitize_terminal_text(card.body.trim().into()).into_owned(),
+            },
+        }
+    }
 }
 
 pub(crate) fn try_parse_cross_session_event(message: &str) -> Option<CrossSessionMessageCell> {
-    let (header, rest) = match message.split_once('\n') {
-        Some((first, tail)) => (first, tail),
-        None => (message, ""),
-    };
-    let (direction, peer) = if let Some(inner) = header
-        .strip_prefix("[cross-session → ")
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        (CrossSessionDirection::Sent, inner)
-    } else if let Some(inner) = header
-        .strip_prefix("[cross-session ← ")
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        (CrossSessionDirection::Received, inner)
-    } else if let Some(inner) = header
-        .strip_prefix("[cross-session ⓘ ")
-        .and_then(|s| s.strip_suffix(']'))
-    {
-        (CrossSessionDirection::Notice, inner)
-    } else {
+    codex_protocol::vellux_card::VelluxCard::parse_warning_text(message)
+        .map(CrossSessionMessageCell::from_card)
+}
+
+pub(crate) fn try_parse_cross_session_tool_output(
+    item: &codex_app_server_protocol::ThreadItemPayload,
+) -> Option<CrossSessionMessageCell> {
+    let codex_app_server_protocol::ThreadItemPayload::FunctionCallOutput {
+        namespace,
+        name,
+        kind,
+        output,
+        ..
+    } = item
+    else {
         return None;
     };
-
-    Some(CrossSessionMessageCell {
-        direction,
-        peer: sanitize_terminal_text(peer.trim().into()).into_owned(),
-        body: sanitize_terminal_text(rest.trim().into()).into_owned(),
-    })
+    codex_protocol::vellux_card::VelluxCard::parse_output(
+        *kind,
+        namespace.as_deref(),
+        name,
+        output,
+    )
+    .map(CrossSessionMessageCell::from_card)
 }
 
 impl HistoryCell for CrossSessionMessageCell {
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
-        let header = match self.direction {
-            CrossSessionDirection::Sent => Line::from(vec![
+        use codex_protocol::vellux_card::VelluxCardKind;
+        let label = self.card.label.clone();
+        let header = match self.card.kind {
+            VelluxCardKind::CrossSessionSent => Line::from(vec![
                 "→ ".fg(accent_color()).bold(),
                 "Sent to ".dim(),
-                self.peer.clone().bold(),
+                label.bold(),
             ]),
-            CrossSessionDirection::Received => Line::from(vec![
+            VelluxCardKind::CrossSessionReceived => Line::from(vec![
                 "← ".green().bold(),
                 "Message from ".dim(),
-                self.peer.clone().bold(),
+                label.bold(),
             ]),
-            CrossSessionDirection::Notice => Line::from(vec![
+            VelluxCardKind::CrossSessionNotice => Line::from(vec![
                 "ⓘ ".fg(accent_color()),
                 "Cross-session notice (".dim(),
-                self.peer.clone().bold(),
+                label.bold(),
                 ")".dim(),
+            ]),
+            VelluxCardKind::CronTriggered => Line::from(vec![
+                "⏱ ".fg(accent_color()).bold(),
+                "Cron (".dim(),
+                label.bold(),
+                ")".dim(),
+            ]),
+            VelluxCardKind::MonitorEvent => Line::from(vec![
+                "◉ ".fg(accent_color()).bold(),
+                "Monitor (".dim(),
+                label.bold(),
+                ")".dim(),
+            ]),
+            VelluxCardKind::HookRewake => Line::from(vec![
+                "↻ ".fg(accent_color()).bold(),
+                "Hook rewake (".dim(),
+                label.bold(),
+                ")".dim(),
+            ]),
+            VelluxCardKind::ToolActivity => Line::from(vec![
+                "◆ ".fg(accent_color()),
+                label.dim(),
             ]),
         };
 
         let mut lines = vec![header];
-        if !self.body.is_empty() {
+        if !self.card.body.is_empty() {
             let wrap_width = width.saturating_sub(2).max(1) as usize;
-            for raw_line in self.body.lines() {
+            for raw_line in self.card.body.lines() {
                 let body_line = Line::from(vec!["  ".into(), raw_line.to_string().into()]);
                 let wrapped = adaptive_wrap_line(
                     &body_line,
@@ -432,13 +455,19 @@ impl HistoryCell for CrossSessionMessageCell {
     }
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
-        let header = match self.direction {
-            CrossSessionDirection::Sent => format!("→ Sent to {}", self.peer),
-            CrossSessionDirection::Received => format!("← Message from {}", self.peer),
-            CrossSessionDirection::Notice => format!("ⓘ Cross-session notice ({})", self.peer),
+        use codex_protocol::vellux_card::VelluxCardKind;
+        let label = &self.card.label;
+        let header = match self.card.kind {
+            VelluxCardKind::CrossSessionSent => format!("→ Sent to {label}"),
+            VelluxCardKind::CrossSessionReceived => format!("← Message from {label}"),
+            VelluxCardKind::CrossSessionNotice => format!("ⓘ Cross-session notice ({label})"),
+            VelluxCardKind::CronTriggered => format!("⏱ Cron ({label})"),
+            VelluxCardKind::MonitorEvent => format!("◉ Monitor ({label})"),
+            VelluxCardKind::HookRewake => format!("↻ Hook rewake ({label})"),
+            VelluxCardKind::ToolActivity => format!("◆ {label}"),
         };
         let mut lines = vec![Line::from(header)];
-        for raw_line in self.body.lines() {
+        for raw_line in self.card.body.lines() {
             lines.push(Line::from(format!("  {raw_line}")));
         }
         lines
@@ -448,30 +477,115 @@ impl HistoryCell for CrossSessionMessageCell {
 #[cfg(test)]
 mod cross_session_tests {
     use super::*;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAME;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE;
+    use codex_protocol::vellux_card::VelluxCard;
+    use codex_protocol::vellux_card::VelluxCardKind;
 
     #[test]
     fn parses_sent_received_and_notice_cross_session_cells() {
         let sent = try_parse_cross_session_event("[cross-session → vellux-test-1]\nping")
             .expect("sent cell");
-        assert_eq!(sent.direction, CrossSessionDirection::Sent);
-        assert_eq!(sent.peer, "vellux-test-1");
-        assert_eq!(sent.body, "ping");
+        assert_eq!(sent.card.kind, VelluxCardKind::CrossSessionSent);
+        assert_eq!(sent.card.label, "vellux-test-1");
+        assert_eq!(sent.card.body, "ping");
         assert!(sent.warning_entries().is_empty());
 
         let recv = try_parse_cross_session_event(
             "[cross-session ← vellux-Desktop-32876]\nhello\nsecond line",
         )
         .expect("received cell");
-        assert_eq!(recv.direction, CrossSessionDirection::Received);
-        assert_eq!(recv.peer, "vellux-Desktop-32876");
+        assert_eq!(recv.card.kind, VelluxCardKind::CrossSessionReceived);
+        assert_eq!(recv.card.label, "vellux-Desktop-32876");
         assert_eq!(recv.raw_lines().len(), 3);
 
         let notice =
             try_parse_cross_session_event("[cross-session ⓘ vellux-test-1]\nstatus=held")
                 .expect("notice cell");
-        assert_eq!(notice.direction, CrossSessionDirection::Notice);
+        assert_eq!(notice.card.kind, VelluxCardKind::CrossSessionNotice);
 
         assert!(try_parse_cross_session_event("regular warning").is_none());
+    }
+
+    #[test]
+    fn parses_all_vellux_tool_output_card_kinds_and_ignores_unrelated_outputs() {
+        use codex_app_server_protocol::FunctionCallOutputKind;
+        use codex_app_server_protocol::ThreadItemPayload;
+        use codex_protocol::models::FunctionCallOutputBody;
+
+        for (kind, label, body, expected_header) in [
+            (
+                VelluxCardKind::CrossSessionReceived,
+                "backend",
+                "hello from peer",
+                "← Message from backend",
+            ),
+            (
+                VelluxCardKind::CrossSessionSent,
+                "backend",
+                "ack",
+                "→ Sent to backend",
+            ),
+            (
+                VelluxCardKind::CronTriggered,
+                "cron-1",
+                "check build",
+                "⏱ Cron (cron-1)",
+            ),
+            (
+                VelluxCardKind::MonitorEvent,
+                "mon-1",
+                "ready",
+                "◉ Monitor (mon-1)",
+            ),
+            (
+                VelluxCardKind::HookRewake,
+                "asyncRewake",
+                "failed",
+                "↻ Hook rewake (asyncRewake)",
+            ),
+            (
+                VelluxCardKind::ToolActivity,
+                "Worktree · entered /tmp/wt",
+                "",
+                "◆ Worktree · entered /tmp/wt",
+            ),
+        ] {
+            let card = VelluxCard::new(kind, label, body);
+            let item = ThreadItemPayload::FunctionCallOutput {
+                id: "item-1".to_string(),
+                namespace: Some(VELLUX_EVENT_NAMESPACE.to_string()),
+                name: VELLUX_EVENT_NAME.to_string(),
+                kind: None,
+                is_steer: false,
+                output: FunctionCallOutputBody::Text(card.to_json_text()),
+            };
+            let cell = try_parse_cross_session_tool_output(&item).expect("vellux card cell");
+            assert_eq!(cell.card.kind, kind);
+            assert_eq!(cell.raw_lines()[0].to_string(), expected_header);
+        }
+
+        let card_json =
+            VelluxCard::new(VelluxCardKind::CrossSessionReceived, "backend", "hi").to_json_text();
+        let wrong_namespace = ThreadItemPayload::FunctionCallOutput {
+            id: "item-2".to_string(),
+            namespace: Some("other".to_string()),
+            name: VELLUX_EVENT_NAME.to_string(),
+            kind: None,
+            is_steer: false,
+            output: FunctionCallOutputBody::Text(card_json.clone()),
+        };
+        assert!(try_parse_cross_session_tool_output(&wrong_namespace).is_none());
+
+        let marked_tool_result = ThreadItemPayload::FunctionCallOutput {
+            id: "item-3".to_string(),
+            namespace: Some(VELLUX_EVENT_NAMESPACE.to_string()),
+            name: VELLUX_EVENT_NAME.to_string(),
+            kind: Some(FunctionCallOutputKind::ToolResult),
+            is_steer: false,
+            output: FunctionCallOutputBody::Text(card_json),
+        };
+        assert!(try_parse_cross_session_tool_output(&marked_tool_result).is_none());
     }
 }
 

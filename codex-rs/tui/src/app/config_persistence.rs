@@ -42,16 +42,19 @@ pub(super) fn resume_model_settings_for_overrides(
             effort: launch.effort.clone(),
         };
     }
-    let selected = |key| crate::app_server_session::launch_value(&config.config_layer_stack, key);
+    let selected_launch =
+        |key| crate::app_server_session::launch_value(&config.config_layer_stack, key);
+    let selected_cli =
+        |key| crate::app_server_session::session_flag_value(&config.config_layer_stack, key);
     let model = harness_overrides
         .model
         .clone()
-        .or_else(|| selected("model")?.as_str().map(str::to_owned));
-    let effort = selected("model_reasoning_effort").map(|value| serde_json::json!(value));
+        .or_else(|| selected_cli("model")?.as_str().map(str::to_owned));
+    let effort = selected_cli("model_reasoning_effort").map(|value| serde_json::json!(value));
     if model.is_some()
         || effort.is_some()
         || harness_overrides.model_provider.is_some()
-        || selected("model_provider").is_some()
+        || selected_launch("model_provider").is_some()
     {
         crate::app_server_session::ResumeModelSettings::Launch { model, effort }
     } else {
@@ -1698,16 +1701,21 @@ mod tests {
         let profile = "work"
             .parse::<codex_config::ProfileV2Name>()
             .expect("valid profile name");
-        for (key, expected) in [
+        for (key, expected_cli, expected_profile) in [
             (
                 "model",
                 crate::app_server_session::ResumeModelSettings::Launch {
                     model: Some("value".into()),
                     effort: None,
                 },
+                crate::app_server_session::ResumeModelSettings::RestoreFromThread,
             ),
             (
                 "model_provider",
+                crate::app_server_session::ResumeModelSettings::Launch {
+                    model: None,
+                    effort: None,
+                },
                 crate::app_server_session::ResumeModelSettings::Launch {
                     model: None,
                     effort: None,
@@ -1719,9 +1727,11 @@ mod tests {
                     model: None,
                     effort: Some("value".into()),
                 },
+                crate::app_server_session::ResumeModelSettings::RestoreFromThread,
             ),
             (
                 "sandbox_mode",
+                crate::app_server_session::ResumeModelSettings::RestoreFromThread,
                 crate::app_server_session::ResumeModelSettings::RestoreFromThread,
             ),
         ] {
@@ -1738,13 +1748,41 @@ mod tests {
                 Default::default(),
             )
             .expect("session flags layer stack");
-            assert_eq!(app.resume_model_settings(&app.config), expected);
+            assert_eq!(app.resume_model_settings(&app.config), expected_cli);
 
             app.config.config_layer_stack = ConfigLayerStack::default()
                 .with_user_config_profile(&profile_path, Some(&profile), config)
                 .expect("user config profile layer stack");
-            assert_eq!(app.resume_model_settings(&app.config), expected);
+            assert_eq!(app.resume_model_settings(&app.config), expected_profile);
         }
+
+        // Combined named profile (like `--profile vellux`) with model_provider + model + effort:
+        // model and effort stay None so the server can restore the thread's saved model for the
+        // matching provider, while `Launch` preserves the profile's model_provider.
+        let combined_profile = TomlValue::Table(toml::map::Map::from_iter([
+            (
+                "model_provider".to_string(),
+                TomlValue::String("Router".to_string()),
+            ),
+            (
+                "model".to_string(),
+                TomlValue::String("gpt-6.3-astra".to_string()),
+            ),
+            (
+                "model_reasoning_effort".to_string(),
+                TomlValue::String("xhigh".to_string()),
+            ),
+        ]));
+        app.config.config_layer_stack = ConfigLayerStack::default()
+            .with_user_config_profile(&profile_path, Some(&profile), combined_profile)
+            .expect("combined profile layer stack");
+        assert_eq!(
+            app.resume_model_settings(&app.config),
+            crate::app_server_session::ResumeModelSettings::Launch {
+                model: None,
+                effort: None,
+            }
+        );
 
         app.config.config_layer_stack = ConfigLayerStack::default()
             .with_user_config(

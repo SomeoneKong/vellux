@@ -302,27 +302,37 @@ impl App {
         preloaded: bool,
     ) -> (TranscriptCells, TranscriptCells) {
         let mut unfinished = std::collections::HashMap::new();
-        if matches!(self.app_server_target, AppServerTarget::Cloud)
-            && let Some(thread) = self.view_for_thread_mut(thread_id)
+        let is_cloud = matches!(self.app_server_target, AppServerTarget::Cloud);
+        if let Some(thread) = self.view_for_thread_mut(thread_id)
             && thread.chat_widget.thread_id() == Some(thread_id)
         {
-            // A live cell can outlast its notification. Keep the row in the store,
-            // but don't prepend it again when paging across the recovery window.
+            // Deduplicate Vellux event cards across incremental older-history pages and live events.
             items.retain(|(turn, item)| {
-                !thread.chat_widget.has_rendered_cloud_text(turn, item.id())
+                if crate::history_cell::try_parse_cross_session_tool_output(item).is_some() {
+                    thread.chat_widget.record_vellux_card_if_new(turn, item.id())
+                } else {
+                    true
+                }
             });
-            for (turn_id, item) in items.iter().rev().filter(|(turn, item)| {
-                matches!(item, ThreadItemPayload::AgentMessage { .. })
-                    && !hidden_item_ids.contains(&(turn.as_str(), item.id()))
-            }) {
-                if let Some(turn) = turns.iter().find(|turn| turn.id == *turn_id)
-                    && let Some(entry) = turn.items.iter().find(|entry| entry.id() == item.id())
-                    && let Some((key, environment)) =
-                        thread
-                            .chat_widget
-                            .remember_older_cloud_reply(turn_id, entry, &turn.status)
-                {
-                    unfinished.insert(key, environment);
+            if is_cloud {
+                // A live cell can outlast its notification. Keep the row in the store,
+                // but don't prepend it again when paging across the recovery window.
+                items.retain(|(turn, item)| {
+                    !thread.chat_widget.has_rendered_cloud_text(turn, item.id())
+                });
+                for (turn_id, item) in items.iter().rev().filter(|(turn, item)| {
+                    matches!(item, ThreadItemPayload::AgentMessage { .. })
+                        && !hidden_item_ids.contains(&(turn.as_str(), item.id()))
+                }) {
+                    if let Some(turn) = turns.iter().find(|turn| turn.id == *turn_id)
+                        && let Some(entry) = turn.items.iter().find(|entry| entry.id() == item.id())
+                        && let Some((key, environment)) =
+                            thread
+                                .chat_widget
+                                .remember_older_cloud_reply(turn_id, entry, &turn.status)
+                    {
+                        unfinished.insert(key, environment);
+                    }
                 }
             }
         }

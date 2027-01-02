@@ -48,6 +48,8 @@ pub(in crate::local) async fn first_message_preview(
                              AND json_extract(item_json, '$.name') = 'automation_run')
                          OR (json_extract(item_json, '$.namespace') = 'codex_app'
                              AND json_extract(item_json, '$.name') = 'automation_update')
+                         OR (json_extract(item_json, '$.namespace') = 'vellux'
+                             AND json_extract(item_json, '$.name') = 'vellux_event')
                      )
                      ELSE 0
                  END

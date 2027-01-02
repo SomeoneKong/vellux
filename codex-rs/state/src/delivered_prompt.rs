@@ -14,6 +14,17 @@ pub fn delivered_prompt_preview(output: &FunctionCallOutputItem) -> Option<Strin
     ) {
         return Some(instructions.to_owned());
     }
+    if !output.is_steer
+        && let Some(preview) = codex_protocol::vellux_card::VelluxCard::parse_output(
+            output.kind,
+            output.namespace.as_deref(),
+            &output.name,
+            &output.output,
+        )
+        .and_then(|card| card.preview_line())
+    {
+        return Some(preview);
+    }
     let legacy_delegation = matches!(output.namespace.as_deref(), Some("codex_app" | "codex_tui"))
         && matches!(
             output.name.as_str(),

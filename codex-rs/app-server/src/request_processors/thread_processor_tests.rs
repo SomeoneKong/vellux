@@ -922,6 +922,7 @@ mod thread_processor_behavior_tests {
             location: None,
             credential_file: None,
             include_internal_metadata: false,
+            enable_request_compression: false,
         };
         let config_manager = ConfigManager::new(
             temp_dir.path().to_path_buf(),
@@ -1226,6 +1227,57 @@ mod thread_processor_behavior_tests {
             Some("mock_provider".to_string())
         );
         assert_eq!(request_overrides, None);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_persisted_resume_metadata_restores_model_and_effort_for_matching_provider()
+    -> Result<()> {
+        let mut request_overrides = None;
+        let mut typesafe_overrides = ConfigOverrides {
+            model_provider: Some("mock_provider".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let persisted_metadata =
+            test_thread_metadata(Some("gpt-6.1-terra"), Some(ReasoningEffort::High))?;
+
+        let has_override = merge_persisted_resume_metadata(
+            &mut request_overrides,
+            &mut typesafe_overrides,
+            &persisted_metadata,
+        );
+
+        assert!(!has_override);
+        assert_eq!(typesafe_overrides.model, Some("gpt-6.1-terra".to_string()));
+        assert_eq!(
+            typesafe_overrides.model_provider,
+            Some("mock_provider".to_string())
+        );
+        assert_eq!(
+            request_overrides,
+            Some(HashMap::from([(
+                "model_reasoning_effort".to_string(),
+                serde_json::Value::String("high".to_string()),
+            )]))
+        );
+
+        let mut request_overrides_none_effort = None;
+        let mut typesafe_overrides_none_effort = ConfigOverrides {
+            model_provider: Some("mock_provider".to_string()),
+            ..ConfigOverrides::default()
+        };
+        let persisted_none_effort = test_thread_metadata(Some("gpt-6.1-terra"), None)?;
+        let has_override_none_effort = merge_persisted_resume_metadata(
+            &mut request_overrides_none_effort,
+            &mut typesafe_overrides_none_effort,
+            &persisted_none_effort,
+        );
+        assert!(!has_override_none_effort);
+        assert_eq!(
+            typesafe_overrides_none_effort.model,
+            Some("gpt-6.1-terra".to_string())
+        );
+        assert_eq!(request_overrides_none_effort, None);
         Ok(())
     }
 

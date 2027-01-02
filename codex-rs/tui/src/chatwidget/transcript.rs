@@ -100,6 +100,9 @@ pub(super) struct TranscriptState {
     pub(super) last_plan_progress: Option<(usize, usize)>,
     /// Incremental buffer for streamed plan content.
     pub(super) plan_delta_buffer: String,
+    /// Persisted Vellux event cards already inserted into this view, keyed by `(turn_id, item_id)`
+    /// to prevent duplicate rendering when snapshot replay overlaps with live `ItemCompleted`.
+    pub(super) rendered_vellux_cards: std::collections::HashSet<(String, String)>,
     /// True while a plan item is streaming.
     pub(super) plan_item_active: bool,
 }
@@ -167,6 +170,7 @@ impl TranscriptState {
         self.last_agent_copy_item = None;
         self.historical_copy_order = None;
         self.committed_turn_response = None;
+        self.rendered_vellux_cards.clear();
     }
 
     pub(super) fn reset_turn_flags(&mut self) {

@@ -12,7 +12,7 @@ body:
     attributes:
       label: Vellux version
       description: Output of `vellux --version` and `vellux --vellux-info`
-      placeholder: "vellux 1.0.0+codex.0.179.0"
+      placeholder: "vellux 1.0.1+codex.0.179.0"
     validations:
       required: true
   - type: input

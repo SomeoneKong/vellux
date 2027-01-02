@@ -1784,55 +1784,68 @@ fn add_core_utility_tools(
     let environment_mode = tool_environment_mode(context.environments);
     let model_messages = ResolvedModelMessages::from_model(context.model_info);
 
+    fn register_vellux_tool<T>(registry: &mut ToolRegistry, tool: T)
+    where
+        T: crate::tools::handlers::vellux_tools::VelluxDeclaredTool
+            + crate::tools::registry::ToolExecutor<crate::tools::context::ToolInvocation>
+            + 'static,
+    {
+        debug_assert_eq!(
+            tool.finishes_on_cancellation(),
+            T::VISIBILITY == crate::tools::handlers::vellux_tools::VelluxToolVisibility::Audited
+        );
+        registry.add(tool);
+    }
+
     if turn_context.config.vellux.uses_cc_task_graph() {
         // Mutually exclusive task mode: expose shared dependency task graph and suppress `update_plan`.
-        registry.add(crate::tools::handlers::vellux_tools::TaskCreateHandler);
-        registry.add(crate::tools::handlers::vellux_tools::TaskUpdateHandler);
-        registry.add(crate::tools::handlers::vellux_tools::TaskListHandler);
-        registry.add(crate::tools::handlers::vellux_tools::TaskGetHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskCreateHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskUpdateHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskListHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskGetHandler);
     } else if turn_context.config.update_plan_enabled {
         registry.add(PlanHandler);
     }
 
     if turn_context.config.vellux.uses_workspace_tools() {
-        registry.add(crate::tools::handlers::vellux_tools::ReadToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::EditToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::WriteToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::GrepToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::GlobToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::WebFetchToolHandler);
-        registry.add(crate::tools::handlers::vellux_tools::ReadPersistedOutputHandler);
-        registry.add(crate::tools::handlers::vellux_tools::ContextStatusHandler);
-        registry.add(crate::tools::handlers::vellux_tools::RewindPreviewHandler);
-        registry.add(crate::tools::handlers::vellux_tools::RewindApplyHandler);
-        registry.add(crate::tools::handlers::vellux_tools::SkillRunHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ReadToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::EditToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::WriteToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::GrepToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::GlobToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::WebFetchToolHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ReadPersistedOutputHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ContextStatusHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::RewindPreviewHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::RewindApplyHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::SkillRunHandler);
     }
     if turn_context.config.vellux.uses_automation_tools() {
-        registry.add(crate::tools::handlers::vellux_tools::TaskOutputHandler);
-        registry.add(crate::tools::handlers::vellux_tools::TaskStopHandler);
-        registry.add(crate::tools::handlers::vellux_tools::MonitorHandler);
-        registry.add(crate::tools::handlers::vellux_tools::CronCreateHandler);
-        registry.add(crate::tools::handlers::vellux_tools::CronListHandler);
-        registry.add(crate::tools::handlers::vellux_tools::CronDeleteHandler);
-        registry.add(crate::tools::handlers::vellux_tools::EnterWorktreeHandler);
-        registry.add(crate::tools::handlers::vellux_tools::ExitWorktreeHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskOutputHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::TaskStopHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::MonitorHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::CronCreateHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::CronListHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::CronDeleteHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::EnterWorktreeHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ExitWorktreeHandler);
     }
     if turn_context.config.vellux.uses_mcp_channels() {
-        registry.add(crate::tools::handlers::vellux_tools::McpPromptHandler);
-        registry.add(crate::tools::handlers::vellux_tools::ChannelBridgeHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::McpPromptHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ChannelBridgeHandler);
     }
     if turn_context.config.vellux.uses_project_memory() {
-        registry.add(crate::tools::handlers::vellux_tools::MemoryListHandler);
-        registry.add(crate::tools::handlers::vellux_tools::MemoryReadHandler);
-        registry.add(crate::tools::handlers::vellux_tools::MemoryWriteHandler);
-        registry.add(crate::tools::handlers::vellux_tools::MemoryDeleteHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::MemoryListHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::MemoryReadHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::MemoryWriteHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::MemoryDeleteHandler);
     }
     if turn_context.config.vellux.uses_peer_inbox() {
-        registry.add(crate::tools::handlers::vellux_tools::ListAgentsHandler);
-        registry.add(crate::tools::handlers::vellux_tools::SendMessageHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::ListAgentsHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::SendMessageHandler);
     }
     if turn_context.config.vellux.uses_workflows() {
-        registry.add(crate::tools::handlers::vellux_tools::WorkflowHandler);
+        register_vellux_tool(registry, crate::tools::handlers::vellux_tools::WorkflowHandler);
     }
 
     if features.enabled(Feature::DeferredExecutor) {

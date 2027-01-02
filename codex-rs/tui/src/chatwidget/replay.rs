@@ -43,6 +43,12 @@ impl ChatWidget {
         self.transcript.has_replayed_cloud_text(turn_id, item_id)
     }
 
+    pub(crate) fn record_vellux_card_if_new(&mut self, turn_id: &str, item_id: &str) -> bool {
+        self.transcript
+            .rendered_vellux_cards
+            .insert((turn_id.to_owned(), item_id.to_owned()))
+    }
+
     /// Record replies newest-to-oldest before the loaded response window, without replay effects.
     pub(crate) fn remember_older_cloud_reply(
         &mut self,
@@ -987,7 +993,18 @@ impl ChatWidget {
                 self.on_context_compaction_completed(&id, from_replay);
             }
             ThreadItemPayload::FunctionCallOutput { .. } => {
-                if let Some(cell) = history_cell::DeliveredPromptCell::from_tool_output(&item) {
+                if let Some(cell) = history_cell::try_parse_cross_session_tool_output(&item) {
+                    if self
+                        .transcript
+                        .rendered_vellux_cards
+                        .insert((turn_id.clone(), item.id().to_string()))
+                    {
+                        self.dismiss_turn_welcome(replay_kind);
+                        self.add_to_history(cell);
+                        self.request_redraw();
+                    }
+                } else if let Some(cell) = history_cell::DeliveredPromptCell::from_tool_output(&item)
+                {
                     self.add_to_history(cell);
                 }
             }

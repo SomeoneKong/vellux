@@ -329,7 +329,9 @@ fn item_to_cells(
             }
         }
         ThreadItemPayload::FunctionCallOutput { .. } => {
-            if let Some(cell) = DeliveredPromptCell::from_tool_output(&item) {
+            if let Some(cell) = crate::history_cell::try_parse_cross_session_tool_output(&item) {
+                cells.push(Arc::new(cell));
+            } else if let Some(cell) = DeliveredPromptCell::from_tool_output(&item) {
                 cells.push(Arc::new(cell));
             }
         }

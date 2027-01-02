@@ -83,7 +83,7 @@ pub fn read_file_tracked(
     if ext.as_deref() == Some("pdf") {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "PDF reading is not supported in Vellux v1.0.0; extract or convert the PDF to text/markdown first",
+            "PDF reading is not supported in this Vellux build; extract or convert the PDF to text/markdown first",
         ));
     }
     let raw_bytes = fs::read(&resolved)?;

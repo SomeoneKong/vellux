@@ -184,6 +184,8 @@ pub struct ManagedBackgroundTask {
     pub state: TaskLifecycleState,
     pub next_event_seq: u64,
     pub output_buffer: String,
+    #[serde(default)]
+    pub output_base_offset: usize,
     pub output_truncated: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -197,6 +199,7 @@ pub struct TaskOutputChunk {
     pub next_offset: usize,
     pub content: String,
     pub output_truncated: bool,
+    pub has_more: bool,
 }
 
 const MAX_TASK_BUFFER_BYTES: usize = 256 * 1024;
@@ -231,6 +234,7 @@ impl UnifiedTaskRegistry {
                 state: TaskLifecycleState::Running,
                 next_event_seq: 1,
                 output_buffer: String::new(),
+                output_base_offset: 0,
                 output_truncated: false,
                 created_at: now,
                 updated_at: now,
@@ -248,14 +252,20 @@ impl UnifiedTaskRegistry {
         if task.output_buffer.len().saturating_add(chunk.len()) > MAX_TASK_BUFFER_BYTES {
             let keep = MAX_TASK_BUFFER_BYTES.saturating_sub(chunk.len());
             if keep == 0 {
+                let prev_len = task.output_buffer.len();
                 task.output_buffer.clear();
                 let start = chunk.floor_char_boundary(chunk.len().saturating_sub(MAX_TASK_BUFFER_BYTES));
+                task.output_base_offset = task
+                    .output_base_offset
+                    .saturating_add(prev_len)
+                    .saturating_add(start);
                 task.output_buffer.push_str(&chunk[start..]);
             } else {
                 let drop_at = task
                     .output_buffer
                     .ceil_char_boundary(task.output_buffer.len().saturating_sub(keep));
                 task.output_buffer.drain(..drop_at);
+                task.output_base_offset = task.output_base_offset.saturating_add(drop_at);
                 task.output_buffer.push_str(chunk);
             }
             task.output_truncated = true;
@@ -266,20 +276,44 @@ impl UnifiedTaskRegistry {
         true
     }
 
-    /// Reads output starting from caller-supplied byte cursor (idempotent on retry).
+    /// Reads output starting from caller-supplied absolute byte cursor (idempotent on retry
+    /// and continues advancing even after the 256 KiB rolling buffer wraps).
     #[must_use]
     pub fn read_output(&self, task_id: &str, start_offset: usize) -> Option<TaskOutputChunk> {
+        self.read_output_bounded(task_id, start_offset, usize::MAX)
+    }
+
+    /// Reads at most `max_bytes` starting from `start_offset` (on valid UTF-8 boundaries) so
+    /// incremental tool reads stay below downstream model history truncation budgets and
+    /// `next_offset` advances only by the bytes actually returned.
+    #[must_use]
+    pub fn read_output_bounded(
+        &self,
+        task_id: &str,
+        start_offset: usize,
+        max_bytes: usize,
+    ) -> Option<TaskOutputChunk> {
         let task = self.tasks.get(task_id)?;
-        let clamped = start_offset.min(task.output_buffer.len());
-        let safe_start = task.output_buffer.floor_char_boundary(clamped);
-        let content = task.output_buffer[safe_start..].to_string();
+        let buf = task.output_buffer.as_str();
+        let rel = start_offset
+            .saturating_sub(task.output_base_offset)
+            .min(buf.len());
+        let safe_rel = buf.floor_char_boundary(rel);
+        let max_end = safe_rel.saturating_add(max_bytes).min(buf.len());
+        let mut safe_end = buf.floor_char_boundary(max_end);
+        // Always advance at least one char when a non-empty buffer remains and max_bytes > 0.
+        if safe_end == safe_rel && safe_rel < buf.len() && max_bytes > 0 {
+            safe_end = buf.ceil_char_boundary(safe_rel + 1);
+        }
+        let content = buf[safe_rel..safe_end].to_string();
         Some(TaskOutputChunk {
             task_id: task.task_id.clone(),
             state: task.state,
-            start_offset: safe_start,
-            next_offset: task.output_buffer.len(),
+            start_offset: task.output_base_offset.saturating_add(safe_rel),
+            next_offset: task.output_base_offset.saturating_add(safe_end),
             content,
             output_truncated: task.output_truncated,
+            has_more: safe_end < buf.len(),
         })
     }
 
@@ -307,8 +341,11 @@ impl UnifiedTaskRegistry {
         usage: Option<TaskNotificationUsage>,
     ) -> Option<TaskNotification> {
         let task = self.tasks.get_mut(task_id)?;
-        if task.state.is_terminal() {
-            // Terminal task cannot regress to intermediate or emit a duplicate terminal event.
+        if task.state.is_terminal()
+            || (task.state == TaskLifecycleState::Stopping
+                && new_state == TaskLifecycleState::Running)
+        {
+            // Terminal tasks cannot resurrect, and stopping tasks cannot regress back to Running.
             return None;
         }
         let seq = task.next_event_seq;
@@ -427,6 +464,95 @@ mod tests {
                 None,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn rolling_buffer_uses_absolute_offsets_so_incremental_polling_never_stalls() {
+        let mut reg = UnifiedTaskRegistry::default();
+        reg.register("mon-roll", "att-1", "root", BackgroundTaskKind::Monitor, "logs");
+        let fill = "a".repeat(MAX_TASK_BUFFER_BYTES);
+        assert!(reg.append_output("mon-roll", &fill));
+        let c1 = reg.read_output("mon-roll", 0).expect("initial read");
+        assert_eq!(c1.next_offset, MAX_TASK_BUFFER_BYTES);
+
+        // Append more bytes past the 256 KiB cap; polling with previous next_offset must return them.
+        assert!(reg.append_output("mon-roll", "NEW_LINE_1\n"));
+        let c2 = reg
+            .read_output("mon-roll", c1.next_offset)
+            .expect("post-wrap read");
+        assert!(c2.output_truncated);
+        assert_eq!(c2.content, "NEW_LINE_1\n");
+        assert_eq!(c2.next_offset, MAX_TASK_BUFFER_BYTES + "NEW_LINE_1\n".len());
+
+        // A stale cursor behind the retained window clamps to the current buffer start.
+        let c3 = reg.read_output("mon-roll", 0).expect("stale cursor read");
+        assert!(c3.start_offset > 0);
+        assert!(c3.content.ends_with("NEW_LINE_1\n"));
+        assert!(!c3.has_more);
+
+        // Bounded paging over a 96 KiB payload reconstructs the full log without skipping middle data.
+        reg.register("mon-paged", "att-2", "root", BackgroundTaskKind::Monitor, "paged");
+        let mut payload = "x".repeat(48 * 1024);
+        payload.push_str("MIDDLE_ALERT_MARKER");
+        payload.push_str(&"y".repeat(48 * 1024));
+        assert!(reg.append_output("mon-paged", &payload));
+        let mut assembled = String::new();
+        let mut cursor = 0;
+        loop {
+            let page = reg
+                .read_output_bounded("mon-paged", cursor, 32 * 1024)
+                .expect("page");
+            assert!(page.content.len() <= 32 * 1024);
+            assembled.push_str(&page.content);
+            cursor = page.next_offset;
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(assembled, payload);
+        assert!(assembled.contains("MIDDLE_ALERT_MARKER"));
+    }
+
+    #[test]
+    fn stopping_task_cannot_regress_to_running_but_can_finish_terminal() {
+        let mut reg = UnifiedTaskRegistry::default();
+        reg.register(
+            "mon-1",
+            "att-1",
+            "root",
+            BackgroundTaskKind::Monitor,
+            "watch",
+        );
+        assert!(reg.request_stop("mon-1"));
+        assert!(
+            reg.emit_notification(
+                "mon-1",
+                TaskLifecycleState::Running,
+                "late batch",
+                Some("line 1".to_string()),
+                None,
+            )
+            .is_none()
+        );
+        assert_eq!(
+            reg.get("mon-1").map(|t| t.state),
+            Some(TaskLifecycleState::Stopping)
+        );
+        let term = reg
+            .emit_notification(
+                "mon-1",
+                TaskLifecycleState::Cancelled,
+                "Monitor exited (Cancelled)",
+                Some("line 1".to_string()),
+                None,
+            )
+            .expect("terminal notification after stopping");
+        assert!(term.is_terminal);
+        assert_eq!(term.state, TaskLifecycleState::Cancelled);
+        assert_eq!(
+            reg.get("mon-1").map(|t| t.state),
+            Some(TaskLifecycleState::Cancelled)
         );
     }
 

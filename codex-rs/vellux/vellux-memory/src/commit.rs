@@ -79,6 +79,8 @@ pub struct MemoryProposal {
 pub struct PartialCommitSummary {
     pub applied_topics: Vec<String>,
     pub failed_topics: Vec<(String, String)>,
+    #[serde(default)]
+    pub mutated_stages: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -204,9 +206,10 @@ impl MemoryCommitPipeline {
         let mut state: RuntimeStateFile = RecoveryStore::load_or_default(&self.state_path())?;
         let mut applied_topics = Vec::new();
         let mut failed_topics = Vec::new();
+        let mut mutated_stages = Vec::new();
 
         for op in &proposal.ops {
-            match self.apply_single_op(op, proposal, &mut state) {
+            match self.apply_single_op(op, proposal, &mut state, &mut mutated_stages) {
                 Ok(topic_label) => applied_topics.push(topic_label),
                 Err(err) => {
                     let topic_label = match op {
@@ -219,7 +222,20 @@ impl MemoryCommitPipeline {
             }
         }
 
-        RecoveryStore::save_atomic(&self.state_path(), &state)?;
+        if let Err(err) = RecoveryStore::save_atomic(&self.state_path(), &state) {
+            if applied_topics.is_empty() && mutated_stages.is_empty() {
+                return Err(err.into());
+            }
+            failed_topics.push(("runtime_state".to_string(), err.to_string()));
+            return Ok(CommitOutcome::PartialCommitted {
+                summary: PartialCommitSummary {
+                    applied_topics,
+                    failed_topics,
+                    mutated_stages,
+                },
+                recovery_ref: proposal.proposal_id.clone(),
+            });
+        }
 
         if failed_topics.is_empty() {
             Ok(CommitOutcome::Committed { applied_topics })
@@ -228,6 +244,7 @@ impl MemoryCommitPipeline {
                 summary: PartialCommitSummary {
                     applied_topics,
                     failed_topics,
+                    mutated_stages,
                 },
                 recovery_ref: proposal.proposal_id.clone(),
             })
@@ -239,6 +256,7 @@ impl MemoryCommitPipeline {
         op: &MemoryOp,
         proposal: &MemoryProposal,
         state: &mut RuntimeStateFile,
+        mutated_stages: &mut Vec<String>,
     ) -> Result<String, MemoryCommitError> {
         match op {
             MemoryOp::Upsert {
@@ -249,6 +267,7 @@ impl MemoryCommitPipeline {
                 // Upsert: topic first, then index; clear any matching branch tombstone on explicit re-save
                 let target = validate_memory_target_path(&self.memory_dir, topic_path)?;
                 atomic_write_text(&target, content)?;
+                mutated_stages.push(format!("topic:{topic_path}"));
                 if proposal.is_user_explicit {
                     state.tombstones.retain(|t| {
                         !(t.topic_path == *topic_path
@@ -256,6 +275,7 @@ impl MemoryCommitPipeline {
                     });
                 }
                 self.rebuild_index_locked(state, &proposal.git_basis.git_branch)?;
+                mutated_stages.push(format!("index:{topic_path}"));
                 Ok(topic_path.clone())
             }
             MemoryOp::Delete { topic_path } => {
@@ -268,13 +288,19 @@ impl MemoryCommitPipeline {
                     git_branch: proposal.git_basis.git_branch.clone(),
                     deleted_at: Utc::now(),
                 });
-                RecoveryStore::save_atomic(&self.state_path(), state)?;
+                if let Err(err) = RecoveryStore::save_atomic(&self.state_path(), state) {
+                    state.tombstones.pop();
+                    return Err(err.into());
+                }
+                mutated_stages.push(format!("tombstone:{topic_path}"));
                 self.rebuild_index_locked(state, &proposal.git_basis.git_branch)?;
+                mutated_stages.push(format!("index:{topic_path}"));
                 if target.exists() {
                     fs::remove_file(&target).map_err(|source| MemoryCommitError::Io {
                         path: target,
                         source,
                     })?;
+                    mutated_stages.push(format!("deleted:{topic_path}"));
                 }
                 Ok(topic_path.clone())
             }
@@ -306,17 +332,20 @@ impl MemoryCommitPipeline {
                 RecoveryStore::save_atomic(&self.state_path(), state)?;
 
                 atomic_write_text(&new_full, content)?;
+                mutated_stages.push(format!("topic:{new_path}"));
                 if let Some(last) = state.active_commit_progress.last_mut() {
                     last.index_updated = true;
                 }
                 RecoveryStore::save_atomic(&self.state_path(), state)?;
                 self.rebuild_index_locked(state, &proposal.git_basis.git_branch)?;
+                mutated_stages.push(format!("index:{new_path}"));
 
                 if old_full.exists() {
                     fs::remove_file(&old_full).map_err(|source| MemoryCommitError::Io {
                         path: old_full,
                         source,
                     })?;
+                    mutated_stages.push(format!("deleted:{old_path}"));
                 }
                 if let Some(last) = state.active_commit_progress.last_mut() {
                     last.completed = true;
@@ -740,6 +769,47 @@ mod tests {
         assert!(mem.join("old.md").exists());
         let idx = fs::read_to_string(mem.join("MEMORY.md"))?;
         assert!(idx.contains("old.md"));
+        Ok(())
+    }
+
+    #[test]
+    fn partial_commit_with_zero_disk_mutation_leaves_mutated_stages_empty()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wt = tempfile::tempdir()?;
+        let rt = tempfile::tempdir()?;
+        let mem = wt.path().join(".memory");
+        fs::create_dir_all(&mem)?;
+        // Regular file blocks creating a child directory `a.md/b.md` before any disk mutation.
+        fs::write(mem.join("a.md"), "regular file")?;
+
+        let pipeline = MemoryCommitPipeline::new(wt.path(), rt.path().to_path_buf());
+        let basis = GitBasis {
+            worktree_root: wt.path().to_path_buf(),
+            git_branch: "main".to_string(),
+            git_head_oid: "0000000".to_string(),
+        };
+        let proposal = MemoryProposal {
+            proposal_id: "p-conflict".to_string(),
+            producer: "tool".to_string(),
+            git_basis: basis.clone(),
+            base_index_hash: None,
+            base_topic_hashes: BTreeMap::new(),
+            ops: vec![MemoryOp::Upsert {
+                topic_path: "a.md/b.md".to_string(),
+                title: "Blocked".to_string(),
+                content: "cannot write".to_string(),
+            }],
+            is_user_explicit: true,
+        };
+        let outcome = pipeline.commit(&proposal, &basis, true)?;
+        match outcome {
+            CommitOutcome::PartialCommitted { summary, .. } => {
+                assert!(summary.applied_topics.is_empty());
+                assert!(summary.mutated_stages.is_empty());
+                assert_eq!(summary.failed_topics.len(), 1);
+            }
+            other => panic!("expected PartialCommitted with zero mutations, got {other:?}"),
+        }
         Ok(())
     }
 

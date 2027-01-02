@@ -154,3 +154,59 @@ fn automation_instructions_reject_incomplete_or_empty_envelopes() {
         );
     }
 }
+
+#[test]
+fn delivered_prompt_preview_extracts_vellux_opening_cards_and_ignores_actions() {
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAME;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE;
+    use codex_protocol::vellux_card::VelluxCard;
+    use codex_protocol::vellux_card::VelluxCardKind;
+
+    let make = |id: &str, card: VelluxCard| FunctionCallOutputItem {
+        id: id.to_string(),
+        name: VELLUX_EVENT_NAME.to_string(),
+        namespace: Some(VELLUX_EVENT_NAMESPACE.to_string()),
+        kind: None,
+        is_steer: false,
+        output: FunctionCallOutputBody::Text(card.to_json_text()),
+    };
+
+    let inbound = make(
+        "cs-in",
+        VelluxCard::new(
+            VelluxCardKind::CrossSessionReceived,
+            "backend",
+            "please review PR #42\nmore details",
+        ),
+    );
+    assert_eq!(
+        delivered_prompt_preview(&inbound).as_deref(),
+        Some("← backend: please review PR #42")
+    );
+
+    let cron = make(
+        "cron-1",
+        VelluxCard::new(VelluxCardKind::CronTriggered, "cron-1", "run nightly check"),
+    );
+    assert_eq!(
+        delivered_prompt_preview(&cron).as_deref(),
+        Some("⏱ Cron (cron-1): run nightly check")
+    );
+
+    let outbound = make(
+        "cs-out",
+        VelluxCard::new(VelluxCardKind::CrossSessionSent, "backend", "reply"),
+    );
+    assert_eq!(delivered_prompt_preview(&outbound), None);
+
+    let tool = make(
+        "tool-1",
+        VelluxCard::new(VelluxCardKind::ToolActivity, "Edit · src/lib.rs", ""),
+    );
+    assert_eq!(delivered_prompt_preview(&tool), None);
+
+    // Steered incoming mail and exit display-only notices must not hijack thread first preview.
+    let mut steered_inbound = inbound;
+    steered_inbound.is_steer = true;
+    assert_eq!(delivered_prompt_preview(&steered_inbound), None);
+}

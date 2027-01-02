@@ -126,6 +126,14 @@ pub struct PendingAgentMessage {
     pub(crate) delivery: Option<MessageDelivery>,
     #[serde(skip)]
     pub(crate) predecessor: Option<SamplingPredecessor>,
+    #[serde(skip)]
+    pub(crate) vellux_card: Option<codex_protocol::vellux_card::VelluxCard>,
+    #[serde(skip)]
+    pub(crate) channel_binding_epoch: Option<vellux_core::ChannelBindingEpoch>,
+    #[serde(skip)]
+    pub(crate) channel_delivery_id: Option<String>,
+    #[serde(skip)]
+    pub(crate) queued_notice_sent: bool,
 }
 
 impl From<InterAgentCommunication> for PendingAgentMessage {
@@ -169,6 +177,55 @@ impl PendingAgentMessage {
             communication,
             predecessor: delivery.as_mut().and_then(|d| d.predecessor.take()),
             delivery,
+            vellux_card: None,
+            channel_binding_epoch: None,
+            channel_delivery_id: None,
+            queued_notice_sent: false,
+        }
+    }
+
+    pub(crate) fn with_vellux_card(
+        mut self,
+        card: codex_protocol::vellux_card::VelluxCard,
+    ) -> Self {
+        self.vellux_card = Some(card);
+        self
+    }
+
+    pub(crate) fn vellux_card(&self) -> Option<&codex_protocol::vellux_card::VelluxCard> {
+        self.vellux_card.as_ref()
+    }
+
+    pub(crate) fn with_channel_binding_epoch(
+        mut self,
+        epoch: vellux_core::ChannelBindingEpoch,
+    ) -> Self {
+        self.channel_binding_epoch = Some(epoch);
+        self
+    }
+
+    pub(crate) fn channel_binding_epoch(&self) -> Option<&vellux_core::ChannelBindingEpoch> {
+        self.channel_binding_epoch.as_ref()
+    }
+
+    pub(crate) fn with_channel_delivery_id(mut self, delivery_id: String) -> Self {
+        self.channel_delivery_id = Some(delivery_id);
+        self
+    }
+
+    pub(crate) fn channel_delivery_id(&self) -> Option<&str> {
+        self.channel_delivery_id.as_deref()
+    }
+
+    pub(crate) fn is_requeueable_unread(&self) -> bool {
+        self.vellux_card.is_some() || self.awaits_result_write()
+    }
+
+    pub(crate) fn into_requeueable_unread(self) -> Option<Self> {
+        if self.vellux_card.is_some() {
+            Some(self)
+        } else {
+            self.into_unread_result()
         }
     }
 

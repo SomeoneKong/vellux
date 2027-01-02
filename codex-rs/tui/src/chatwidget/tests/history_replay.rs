@@ -523,6 +523,128 @@ async fn replayed_explicit_prompts_render_without_thread_attribution_or_composer
 }
 
 #[tokio::test]
+async fn replayed_cross_session_items_render_consistently_in_chat_and_transcript() {
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAME;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE;
+    use codex_protocol::vellux_card::VelluxCard;
+    use codex_protocol::vellux_card::VelluxCardKind;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let vellux_item = |id: &str, card: VelluxCard, is_steer: bool| {
+        AppServerThreadItemPayload::FunctionCallOutput {
+            id: id.to_string(),
+            namespace: Some(VELLUX_EVENT_NAMESPACE.into()),
+            name: VELLUX_EVENT_NAME.into(),
+            kind: None,
+            is_steer,
+            output: FunctionCallOutputBody::Text(card.to_json_text()),
+        }
+    };
+    let items = [
+        vellux_item(
+            "cs-in",
+            VelluxCard::new(
+                VelluxCardKind::CrossSessionReceived,
+                "backend",
+                "hello from peer",
+            ),
+            false,
+        ),
+        vellux_item(
+            "cs-out",
+            VelluxCard::new(
+                VelluxCardKind::CrossSessionSent,
+                "backend",
+                "ack from vellux",
+            ),
+            false,
+        ),
+        vellux_item(
+            "cs-note",
+            VelluxCard::new(VelluxCardKind::CrossSessionNotice, "worker", "status=held"),
+            true,
+        ),
+        vellux_item(
+            "cron-1",
+            VelluxCard::new(VelluxCardKind::CronTriggered, "cron-1", "nightly check"),
+            false,
+        ),
+        vellux_item(
+            "wt-1",
+            VelluxCard::new(
+                VelluxCardKind::ToolActivity,
+                "Worktree · entered /tmp/wt",
+                "",
+            ),
+            false,
+        ),
+    ];
+    for item in &items {
+        chat.replay_thread_item(
+            item.clone(),
+            "turn-cs-1".into(),
+            ReplayKind::ResumeInitialMessages,
+        );
+    }
+    // Overlapping live completion with the same `(turn_id, item_id)` must be deduplicated,
+    // while a distinct `item_id` with identical text must still render.
+    assert!(!chat.record_vellux_card_if_new("turn-cs-1", "cs-in"));
+    assert!(chat.record_vellux_card_if_new("turn-cs-0", "paged-older-1"));
+    assert!(!chat.record_vellux_card_if_new("turn-cs-0", "paged-older-1"));
+    chat.handle_thread_item(
+        items[0].clone(),
+        "turn-cs-1".into(),
+        ThreadItemRenderSource::Live,
+    );
+    let second_identical = vellux_item(
+        "cs-in-2",
+        VelluxCard::new(
+            VelluxCardKind::CrossSessionReceived,
+            "backend",
+            "hello from peer",
+        ),
+        true,
+    );
+    chat.handle_thread_item(
+        second_identical.clone(),
+        "turn-cs-1".into(),
+        ThreadItemRenderSource::Live,
+    );
+
+    let cells = drain_insert_history(&mut rx);
+    assert_eq!(cells.len(), 6);
+    let rendered = lines_to_single_string(&cells.concat());
+    assert!(rendered.contains("← Message from backend"), "{rendered}");
+    assert!(rendered.contains("hello from peer"), "{rendered}");
+    assert!(rendered.contains("→ Sent to backend"), "{rendered}");
+    assert!(rendered.contains("ack from vellux"), "{rendered}");
+    assert!(
+        rendered.contains("ⓘ Cross-session notice (worker)"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("⏱ Cron (cron-1)"), "{rendered}");
+    assert!(rendered.contains("◆ Worktree · entered /tmp/wt"), "{rendered}");
+
+    let mut all_expected = items.to_vec();
+    all_expected.push(second_identical);
+    let projected = crate::thread_transcript::thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &chat.config.cwd,
+        all_expected,
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    );
+    let transcript = projected
+        .iter()
+        .map(|cell| lines_to_single_string(&cell.transcript_lines(/*width*/ 80)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert_eq!(transcript, rendered);
+    chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+    assert_eq!(chat.bottom_pane.composer_text(), "");
+}
+
+#[tokio::test]
 async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let review_hint = "current changes";

@@ -172,6 +172,7 @@ mod tests {
                         summary: PartialCommitSummary {
                             applied_topics: vec!["a.md".to_string()],
                             failed_topics: vec![("b.md".to_string(), "io err".to_string())],
+                            mutated_stages: vec!["topic:a.md".to_string()],
                         },
                         recovery_ref: "p1".to_string(),
                     },

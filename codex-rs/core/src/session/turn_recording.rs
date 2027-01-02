@@ -26,8 +26,93 @@ use codex_protocol::protocol::TurnAbortReason;
 use codex_thread_store::PersistContext;
 use codex_user_input::ResolvedUserInput;
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use tracing::instrument;
+
+/// Set ONLY when a turn is started by `maybe_start_turn_for_pending_work_with_sub_id`
+/// for pending mailbox work, so that only the first opening-eligible Vellux card of a
+/// true mailbox-wake turn receives `is_steer = false`. Explicit empty-input / context-only
+/// `turn/start` requests never receive this marker, so appended mail always gets `is_steer = true`.
+struct MailboxWakeOpeningEligible(AtomicBool);
+
+pub(crate) fn grant_mailbox_wake_opening_eligibility(turn_context: &TurnContext) {
+    turn_context
+        .extension_data
+        .insert(MailboxWakeOpeningEligible(AtomicBool::new(true)));
+}
+
+fn consume_mailbox_wake_opening_eligibility(turn_context: &TurnContext) -> bool {
+    turn_context
+        .extension_data
+        .get::<MailboxWakeOpeningEligible>()
+        .is_some_and(|flag| flag.0.swap(false, Ordering::SeqCst))
+}
+
+pub(crate) fn clear_mailbox_wake_opening_eligibility(turn_context: &TurnContext) {
+    if let Some(flag) = turn_context
+        .extension_data
+        .get::<MailboxWakeOpeningEligible>()
+    {
+        flag.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// RAII guard that requeues any unread communications still unrecorded if the turn worker
+/// is forcibly aborted (e.g., during step capture or a slow synchronous `UserPromptSubmit` hook).
+pub(crate) struct UnrecordedMailGuard {
+    sess: Arc<Session>,
+    pending: VecDeque<crate::PendingAgentMessage>,
+}
+
+impl UnrecordedMailGuard {
+    pub(crate) fn from_entries(sess: &Arc<Session>, pending_input: &[InputQueueEntry]) -> Self {
+        Self::from_slice_and_entries(sess, &[], pending_input)
+    }
+
+    fn from_slice_and_entries(
+        sess: &Arc<Session>,
+        initial_input: &[TurnInput],
+        pending_input: &[InputQueueEntry],
+    ) -> Self {
+        let mut pending = VecDeque::new();
+        if can_record_input(sess) {
+            for item in initial_input {
+                if let TurnInput::InterAgentCommunication(mail) = item
+                    && let Some(unread) = mail.clone().into_requeueable_unread()
+                {
+                    pending.push_back(unread);
+                }
+            }
+            for entry in pending_input {
+                if let TurnInput::InterAgentCommunication(mail) = &entry.input
+                    && let Some(unread) = mail.clone().into_requeueable_unread()
+                {
+                    pending.push_back(unread);
+                }
+            }
+        }
+        Self {
+            sess: Arc::clone(sess),
+            pending,
+        }
+    }
+
+    fn mark_front_consumed(&mut self) {
+        self.pending.pop_front();
+    }
+}
+
+impl Drop for UnrecordedMailGuard {
+    fn drop(&mut self) {
+        if !self.pending.is_empty() {
+            let items: Vec<_> = self.pending.drain(..).collect();
+            self.sess.input_queue.requeue_unread_communications(items);
+        }
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct RecordedInputs {
@@ -114,6 +199,38 @@ pub(crate) async fn run_hooks_and_record_input_entries(
     pending_input: &[InputQueueEntry],
     recording: Recording,
 ) -> CodexResult<RecordedInputs> {
+    Box::pin(run_hooks_and_record_input_entries_with_guard(
+        sess,
+        turn_context,
+        model_info,
+        initial_input,
+        pending_input,
+        recording,
+        None,
+    ))
+    .await
+}
+
+#[instrument(name = "run_hooks_and_record_inputs_with_guard", level = "trace", skip_all)]
+pub(crate) async fn run_hooks_and_record_input_entries_with_guard(
+    sess: &Arc<Session>,
+    turn_context: &Arc<TurnContext>,
+    model_info: &ModelInfo,
+    initial_input: Option<&[TurnInput]>,
+    pending_input: &[InputQueueEntry],
+    recording: Recording,
+    external_guard: Option<&mut UnrecordedMailGuard>,
+) -> CodexResult<RecordedInputs> {
+    let mut owned_guard = if external_guard.is_none() {
+        Some(UnrecordedMailGuard::from_slice_and_entries(
+            sess,
+            initial_input.unwrap_or_default(),
+            pending_input,
+        ))
+    } else {
+        None
+    };
+    let mail_guard = external_guard.or(owned_guard.as_mut());
     // Stop preserves explicit context without collecting more world state
     // or looking up audio metadata.
     let interrupted = matches!(recording, Recording::Interrupted);
@@ -167,6 +284,7 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             });
             sess.emit_turn_item_started(turn_context, &item).await;
             sess.emit_turn_item_completed(turn_context, item).await;
+            clear_mailbox_wake_opening_eligibility(turn_context);
         }
     }
     let initial_input = initial_input.unwrap_or_default();
@@ -183,6 +301,7 @@ pub(crate) async fn run_hooks_and_record_input_entries(
     let mut blocked_input = false;
     let mut accepted_user_input = false;
     let mut input_error = None;
+    let mut mail_guard = mail_guard;
     for input_item in recordable_inputs(
         sess,
         model_info,
@@ -190,8 +309,11 @@ pub(crate) async fn run_hooks_and_record_input_entries(
         pending_input,
         initial_context.as_deref(),
     ) {
-        let (input_item, additional_context, is_followup) = input_item?;
-        let _ = is_followup;
+        let (input_item, additional_context, _is_followup) = input_item?;
+        let is_requeueable_mail = matches!(
+            input_item.as_ref(),
+            TurnInput::InterAgentCommunication(mail) if mail.is_requeueable_unread()
+        );
         let hook_outcome =
             inspect_pending_input(sess, turn_context, &input_item, interrupted).await;
         let realtime_handoff_id = match input_item.as_ref() {
@@ -199,6 +321,11 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             _ => None,
         };
         if hook_outcome.should_stop {
+            if is_requeueable_mail
+                && let Some(guard) = mail_guard.as_deref_mut()
+            {
+                guard.mark_front_consumed();
+            }
             if let Some(id) = realtime_handoff_id {
                 sess.reject_realtime_handoff(id).await;
             }
@@ -216,11 +343,60 @@ pub(crate) async fn run_hooks_and_record_input_entries(
                 sess.record_submission_context(turn_context, model_info, input)
                     .await;
             }
+            if let TurnInput::InterAgentCommunication(mail) = input_item.as_ref()
+                && let Some(epoch) = mail.channel_binding_epoch()
+                && !crate::tools::handlers::vellux_tools::is_channel_binding_epoch_still_valid(
+                    sess, epoch,
+                )
+            {
+                if let Some(delivery_id) = mail.channel_delivery_id() {
+                    crate::tools::handlers::vellux_tools::release_channel_stale_reservation(
+                        sess,
+                        delivery_id,
+                        "channel binding epoch expired before turn recording",
+                    );
+                }
+                if is_requeueable_mail
+                    && let Some(guard) = mail_guard.as_deref_mut()
+                {
+                    guard.mark_front_consumed();
+                }
+                continue;
+            }
             if batch_hosted_mail
                 && let TurnInput::InterAgentCommunication(mail) = input_item.as_ref()
             {
+                let vellux_card = mail.vellux_card().cloned();
+                let channel_delivery_id = mail.channel_delivery_id().map(str::to_owned);
+                // Hook & epoch checks passed; disarm unrecorded requeue before writing into
+                // model history so a post-write rollout flush stall cannot duplicate model input.
+                if is_requeueable_mail
+                    && let Some(guard) = mail_guard.as_deref_mut()
+                {
+                    guard.mark_front_consumed();
+                }
                 sess.record_inter_agent_communication(turn_context, model_info, mail.clone())
                     .await;
+                if let Some(delivery_id) = channel_delivery_id.as_deref() {
+                    crate::tools::handlers::vellux_tools::mark_channel_delivery_consumed(
+                        sess,
+                        delivery_id,
+                        &turn_context.sub_id,
+                    );
+                }
+                if let Some(card) = vellux_card {
+                    let is_steer = !(card.is_opening_prompt()
+                        && consume_mailbox_wake_opening_eligibility(turn_context));
+                    crate::tools::handlers::vellux_tools::emit_vellux_card_turn_item(
+                        sess,
+                        turn_context,
+                        card,
+                        is_steer,
+                    )
+                    .await;
+                } else {
+                    clear_mailbox_wake_opening_eligibility(turn_context);
+                }
                 record_additional_contexts(sess, turn_context, hook_outcome.additional_contexts)
                     .await;
                 checkpoint_agent_mail = true;
@@ -242,6 +418,35 @@ pub(crate) async fn run_hooks_and_record_input_entries(
                     TurnInput::ResponseItem(item) if item.metadata.is_none()
                         && super::inject::plaintext_agent_messages([&item.item]).is_some()
                 );
+            let is_native_inter_agent_mail = matches!(
+                input_item.as_ref(),
+                TurnInput::InterAgentCommunication(mail) if mail.vellux_card().is_none()
+            );
+            let vellux_card = match input_item.as_ref() {
+                TurnInput::InterAgentCommunication(mail) => mail.vellux_card().cloned(),
+                _ => None,
+            };
+            let channel_delivery_id = match input_item.as_ref() {
+                TurnInput::InterAgentCommunication(mail) => {
+                    mail.channel_delivery_id().map(str::to_owned)
+                }
+                _ => None,
+            };
+            let is_opening_tool_prompt = matches!(
+                input_item.as_ref(),
+                TurnInput::FunctionCallOutput {
+                    is_steer: false,
+                    kind: Some(kind),
+                    ..
+                } if kind.is_prompt()
+            );
+            // Hook & epoch checks passed; disarm unrecorded requeue before writing into
+            // model history so a post-write rollout flush stall cannot duplicate model input.
+            if is_requeueable_mail
+                && let Some(guard) = mail_guard.as_deref_mut()
+            {
+                guard.mark_front_consumed();
+            }
             match record_pending_input(
                 sess,
                 turn_context,
@@ -253,6 +458,27 @@ pub(crate) async fn run_hooks_and_record_input_entries(
             .await
             {
                 Ok(sequence) => {
+                    if let Some(delivery_id) = channel_delivery_id.as_deref() {
+                        crate::tools::handlers::vellux_tools::mark_channel_delivery_consumed(
+                            sess,
+                            delivery_id,
+                            &turn_context.sub_id,
+                        );
+                    }
+                    if is_user_input || is_opening_tool_prompt || is_native_inter_agent_mail {
+                        clear_mailbox_wake_opening_eligibility(turn_context);
+                    }
+                    if let Some(card) = vellux_card {
+                        let is_steer = !(card.is_opening_prompt()
+                            && consume_mailbox_wake_opening_eligibility(turn_context));
+                        crate::tools::handlers::vellux_tools::emit_vellux_card_turn_item(
+                            sess,
+                            turn_context,
+                            card,
+                            is_steer,
+                        )
+                        .await;
+                    }
                     if is_deferred_mail {
                         deferred_mail_sequence = sequence;
                     }
@@ -436,4 +662,22 @@ pub(super) fn unsupported_uploaded_audio_error() -> CodexErr {
     CodexErr::UnsupportedOperation(
         "The selected model does not support uploaded audio. Choose an audio-capable model or remove the attachment.".to_string(),
     )
+}
+
+#[cfg(test)]
+mod mailbox_wake_opening_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_empty_turn_without_mailbox_grant_never_promotes_mail_to_opening() {
+        let data = codex_extension_api::ExtensionData::new("turn-1".to_string());
+        assert!(data.get::<MailboxWakeOpeningEligible>().is_none());
+
+        data.insert(MailboxWakeOpeningEligible(AtomicBool::new(true)));
+        let flag = data
+            .get::<MailboxWakeOpeningEligible>()
+            .expect("flag inserted");
+        assert!(flag.0.swap(false, Ordering::SeqCst));
+        assert!(!flag.0.swap(false, Ordering::SeqCst));
+    }
 }

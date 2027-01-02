@@ -199,6 +199,7 @@ use futures::future::Either;
 use futures::future::RemoteHandle;
 pub(crate) use launch_overrides::LaunchOverrides;
 pub(crate) use launch_overrides::launch_value;
+pub(crate) use launch_overrides::session_flag_value;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::path::PathBuf;

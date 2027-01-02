@@ -487,6 +487,7 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
     // An idle callback can resume after shutdown, even on threads without a reporter.
     sess.shutting_down.cancel();
     crate::tools::handlers::vellux_tools::stop_cron_scheduler(sess);
+    crate::tools::handlers::vellux_tools::shutdown_peer_inbox(sess);
     let shutdown_cfg = sess.get_config().await;
     if shutdown_cfg.vellux.uses_hooks() {
         let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
@@ -500,7 +501,6 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
         )
         .await;
     }
-    crate::tools::handlers::vellux_tools::shutdown_peer_inbox(sess);
     sess.cancel_cloud_catalog_refreshes();
     sess.approval_publications.close();
     if let Some(reporting) = &sess.outcome_reporting {
@@ -533,50 +533,120 @@ pub(super) async fn shutdown_session_runtime(sess: &Arc<Session>) {
             .await;
     }
     // A draining host can reject an idle root's wake and then shut down normally.
-    // Evicted workers must keep their mailbox for reload.
-    if runtime.suspension_root().is_some()
+    // Evicted workers must keep their native mailbox for reload; only Vellux display
+    // cards are extracted selectively when native full-mailbox drain is not active.
+    let drain_native = runtime.suspension_root().is_some()
         || sess.input_queue.has_mailbox_items_matching(|mail| {
-            mail.recipient.is_root() && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
-        })
-    {
-        let pending: Vec<_> = sess
+            mail.recipient.is_root()
+                && mail.kind() == Some(AgentCommunicationKind::ParentMessage)
+        });
+    let mut pending_native = Vec::new();
+    let mut pending_vellux_cards = Vec::new();
+    if drain_native {
+        let drained: Vec<_> = sess
             .input_queue
             .drain_mailbox()
             .into_iter()
             .map(|mail| mail.communication)
-            .filter(crate::PendingAgentMessage::awaits_result_write)
             .collect();
-        if !pending.is_empty() && sess.live_thread().is_some() {
-            let turn_id = {
-                let state = sess.state.lock().await;
-                state.last_started_turn_id.clone().or_else(|| {
-                    state
-                        .turn_attribution
-                        .as_ref()
-                        .map(|turn| turn.turn_id.clone())
-                })
-            };
-            if wakes_root {
-                if let Some(turn_id) = turn_id.as_ref() {
-                    runtime.record_root_wake_after(turn_id.clone());
-                } else {
-                    runtime.record_shutdown_failure(AgentTreeShutdownFailure::operation_failed(
-                        "tree_suspension",
-                        "record_root_wake",
-                        Some(sess.thread_id),
-                        "missing_previous_turn",
-                    ));
+        for mail in drained {
+            if mail.awaits_result_write() {
+                pending_native.push(mail);
+            } else if let Some(card) = mail.vellux_card().cloned() {
+                if let Some(epoch) = mail.channel_binding_epoch()
+                    && !crate::tools::handlers::vellux_tools::is_channel_binding_epoch_still_valid(
+                        sess, epoch,
+                    )
+                {
+                    if let Some(delivery_id) = mail.channel_delivery_id() {
+                        crate::tools::handlers::vellux_tools::release_channel_stale_reservation(
+                            sess,
+                            delivery_id,
+                            "channel binding epoch expired before session shutdown",
+                        );
+                    }
+                    continue;
                 }
+                pending_vellux_cards.push(card);
             }
-            let context = sess
-                .new_turn_with_default_settings(
-                    turn_id.unwrap_or_else(super::new_submission_id),
-                    Default::default(),
+        }
+    } else {
+        for mail in sess.input_queue.drain_vellux_mailbox_items() {
+            let comm = mail.communication;
+            if let Some(card) = comm.vellux_card().cloned() {
+                if let Some(epoch) = comm.channel_binding_epoch()
+                    && !crate::tools::handlers::vellux_tools::is_channel_binding_epoch_still_valid(
+                        sess, epoch,
+                    )
+                {
+                    if let Some(delivery_id) = comm.channel_delivery_id() {
+                        crate::tools::handlers::vellux_tools::release_channel_stale_reservation(
+                            sess,
+                            delivery_id,
+                            "channel binding epoch expired before session shutdown",
+                        );
+                    }
+                    continue;
+                }
+                pending_vellux_cards.push(card);
+            }
+        }
+    }
+    if (!pending_native.is_empty() || !pending_vellux_cards.is_empty())
+        && sess.live_thread().is_some()
+    {
+        let existing_turn_id = {
+            let state = sess.state.lock().await;
+            state.last_started_turn_id.clone().or_else(|| {
+                state
+                    .turn_attribution
+                    .as_ref()
+                    .map(|turn| turn.turn_id.clone())
+            })
+        };
+        if wakes_root && !pending_native.is_empty() {
+            if let Some(turn_id) = existing_turn_id.as_ref() {
+                runtime.record_root_wake_after(turn_id.clone());
+            } else {
+                runtime.record_shutdown_failure(AgentTreeShutdownFailure::operation_failed(
+                    "tree_suspension",
+                    "record_root_wake",
+                    Some(sess.thread_id),
+                    "missing_previous_turn",
+                ));
+            }
+        }
+        let context = sess
+            .new_turn_with_default_settings(
+                existing_turn_id
+                    .clone()
+                    .unwrap_or_else(super::new_submission_id),
+                Default::default(),
+            )
+            .await;
+        for result in pending_native {
+            sess.record_inter_agent_communication(&context, context.model_info(), result)
+                .await;
+        }
+        if existing_turn_id.is_some() {
+            for card in pending_vellux_cards {
+                let body = if card.body.is_empty() {
+                    "Received before exit (not processed)".to_string()
+                } else {
+                    format!("Received before exit (not processed)\n{}", card.body)
+                };
+                let display_only = codex_protocol::vellux_card::VelluxCard::new(
+                    codex_protocol::vellux_card::VelluxCardKind::CrossSessionNotice,
+                    card.label,
+                    body,
+                );
+                crate::tools::handlers::vellux_tools::emit_vellux_card_turn_item(
+                    sess,
+                    &context,
+                    display_only,
+                    /*is_steer*/ true,
                 )
                 .await;
-            for result in pending {
-                sess.record_inter_agent_communication(&context, context.model_info(), result)
-                    .await;
             }
         }
     }

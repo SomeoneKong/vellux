@@ -300,10 +300,16 @@ pub(crate) fn dispatch_vellux_hook_ref<'a>(
                                     let xml = format!(
                                         "<task-notification>\n  <task-id>hook-async-rewake</task-id>\n  <status>completed</status>\n  <summary>Hook asyncRewake signaled</summary>\n  <result>{summary}</result>\n</task-notification>"
                                     );
+                                    let card = codex_protocol::vellux_card::VelluxCard::new(
+                                        codex_protocol::vellux_card::VelluxCardKind::HookRewake,
+                                        "asyncRewake",
+                                        &summary,
+                                    );
                                     Box::pin(deliver_background_notification(
                                         &live,
                                         "vellux_hook",
                                         xml,
+                                        Some(card),
                                     ))
                                     .await;
                                 }

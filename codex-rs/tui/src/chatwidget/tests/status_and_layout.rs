@@ -541,6 +541,39 @@ async fn token_usage_update_uses_runtime_context_window() {
 }
 
 #[tokio::test]
+async fn vellux_context_status_line_shows_used_compact_and_window_in_k_without_percentage() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.config.model_auto_compact_token_limit = Some(500_000);
+
+    let info = TokenUsageInfo {
+        total_token_usage: TokenUsage::default(),
+        last_token_usage: TokenUsage {
+            total_tokens: 180_000,
+            ..TokenUsage::default()
+        },
+        model_context_window: Some(828_400),
+    };
+    handle_token_count(&mut chat, Some(info.clone()));
+
+    assert_eq!(
+        chat.status_line_value_for_item(crate::bottom_pane::StatusLineItem::VelluxContext),
+        Some("Context 180K/500K (828K)".to_string())
+    );
+
+    chat.config.model_auto_compact_token_limit = None;
+    assert_eq!(
+        chat.status_line_value_for_item(crate::bottom_pane::StatusLineItem::VelluxContext),
+        Some("Context 180K/828K".to_string())
+    );
+
+    chat.config.model_auto_compact_token_limit = Some(900_000);
+    assert_eq!(
+        chat.status_line_value_for_item(crate::bottom_pane::StatusLineItem::VelluxContext),
+        Some("Context 180K/828K".to_string())
+    );
+}
+
+#[tokio::test]
 async fn status_line_git_summary_items_render_values() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.status_line_git_summary = Some(StatusLineGitSummary {

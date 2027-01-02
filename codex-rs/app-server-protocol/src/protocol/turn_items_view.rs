@@ -87,7 +87,100 @@ impl TurnItemsView {
                         && has_field("<instructions>", "</instructions>")
                         && trimmed.ends_with("</heartbeat>"))
             }
+            ("vellux", "vellux_event") => codex_protocol::vellux_card::VelluxCard::parse_output(
+                *kind,
+                Some(namespace.as_str()),
+                name,
+                &FunctionCallOutputBody::Text(text.clone()),
+            )
+            .is_some_and(|card| card.is_opening_prompt()),
             _ => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAME;
+    use codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE;
+    use codex_protocol::vellux_card::VelluxCard;
+    use codex_protocol::vellux_card::VelluxCardKind;
+
+    fn vellux_item(id: &str, card: VelluxCard, is_steer: bool) -> ThreadItemPayload {
+        ThreadItemPayload::FunctionCallOutput {
+            id: id.to_string(),
+            namespace: Some(VELLUX_EVENT_NAMESPACE.to_string()),
+            name: VELLUX_EVENT_NAME.to_string(),
+            kind: None,
+            is_steer,
+            output: FunctionCallOutputBody::Text(card.to_json_text()),
+        }
+    }
+
+    #[test]
+    fn summary_view_includes_opening_vellux_cards_and_excludes_actions_or_steers() {
+        let inbound = vellux_item(
+            "in-1",
+            VelluxCard::new(VelluxCardKind::CrossSessionReceived, "backend", "ping"),
+            false,
+        );
+        let cron = vellux_item(
+            "cron-1",
+            VelluxCard::new(VelluxCardKind::CronTriggered, "cron-1", "check build"),
+            false,
+        );
+        let monitor = vellux_item(
+            "mon-1",
+            VelluxCard::new(VelluxCardKind::MonitorEvent, "mon-1", "ready"),
+            false,
+        );
+        let hook = vellux_item(
+            "hook-1",
+            VelluxCard::new(VelluxCardKind::HookRewake, "asyncRewake", "done"),
+            false,
+        );
+        let notice = vellux_item(
+            "n-1",
+            VelluxCard::new(VelluxCardKind::CrossSessionNotice, "backend", "status=held"),
+            false,
+        );
+        let outbound = vellux_item(
+            "out-1",
+            VelluxCard::new(VelluxCardKind::CrossSessionSent, "backend", "pong"),
+            false,
+        );
+        let tool = vellux_item(
+            "tool-1",
+            VelluxCard::new(VelluxCardKind::ToolActivity, "Worktree · entered /tmp/wt", ""),
+            false,
+        );
+        let steered = vellux_item(
+            "in-2",
+            VelluxCard::new(VelluxCardKind::CrossSessionReceived, "backend", "follow-up"),
+            true,
+        );
+        let malformed = ThreadItemPayload::FunctionCallOutput {
+            id: "bad-1".to_string(),
+            namespace: Some(VELLUX_EVENT_NAMESPACE.to_string()),
+            name: VELLUX_EVENT_NAME.to_string(),
+            kind: None,
+            is_steer: false,
+            output: FunctionCallOutputBody::Text("not valid json".to_string()),
+        };
+
+        assert!(TurnItemsView::is_delivered_prompt(&inbound));
+        assert!(TurnItemsView::is_delivered_prompt(&cron));
+        assert!(TurnItemsView::is_delivered_prompt(&monitor));
+        assert!(TurnItemsView::is_delivered_prompt(&hook));
+        assert!(TurnItemsView::is_delivered_prompt(&notice));
+        assert!(!TurnItemsView::is_delivered_prompt(&outbound));
+        assert!(!TurnItemsView::is_delivered_prompt(&tool));
+        assert!(!TurnItemsView::is_delivered_prompt(&steered));
+        assert!(!TurnItemsView::is_delivered_prompt(&malformed));
+
+        let projected = TurnItemsView::Summary.project_items(&[inbound.clone(), outbound, tool]);
+        assert_eq!(projected.len(), 1);
+        assert_eq!(projected[0].id(), inbound.id());
     }
 }

@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -9,6 +10,7 @@ use std::time::Duration;
 
 use crate::function_tool::FunctionCallError;
 use crate::session::session::Session;
+use crate::session::turn_context::TurnContext;
 use crate::thread_spawn::ThreadSpawnRequest;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
@@ -21,6 +23,9 @@ use chrono::Utc;
 use codex_code_mode::CodeModeToolResult;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use codex_protocol::items::FunctionCallOutputItem;
+use codex_protocol::items::TurnItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::protocol::Event;
@@ -28,6 +33,10 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::WarningEvent;
 use codex_protocol::turn_input::TurnStartOptions;
+use codex_protocol::vellux_card::VELLUX_EVENT_NAME;
+use codex_protocol::vellux_card::VELLUX_EVENT_NAMESPACE;
+use codex_protocol::vellux_card::VelluxCard;
+use codex_protocol::vellux_card::VelluxCardKind;
 use codex_tools::JsonSchema;
 use codex_tools::ResponsesApiTool;
 use codex_tools::ToolName;
@@ -55,6 +64,7 @@ use vellux_channels::InboundPeerEvent;
 use vellux_channels::McpPromptDescriptor;
 use vellux_channels::McpPromptRegistry;
 use vellux_channels::PermissionBehavior;
+use vellux_channels::PermissionDecisionOutcome;
 use vellux_channels::PermissionRelayGuard;
 use vellux_channels::RemotePermissionReply;
 use vellux_channels::UdsInboxHandle;
@@ -64,7 +74,7 @@ use vellux_channels::list_local_peers;
 use vellux_channels::parse_channel_notice;
 use vellux_channels::resolve_peer_target;
 use vellux_channels::resolve_sessions_dir;
-use vellux_channels::send_uds_user_message;
+use vellux_channels::send_uds_user_message_with_id;
 use vellux_channels::start_uds_inbox;
 use vellux_core::HookOutcomeDecision;
 use vellux_core::HookRuntimeGuard;
@@ -275,6 +285,82 @@ fn project_runtime_dir(codex_home: &std::path::Path, cwd: &std::path::Path) -> P
     codex_home.join("vellux-runtime").join(&hash[..16])
 }
 
+/// Declarative timeline visibility policy for every Vellux tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum VelluxToolVisibility {
+    /// Non-audited read-only or internal helper tool (including `SkillRun` and `McpPrompt`,
+    /// whose underlying shell/subagent executions carry their own native visibility).
+    Silent,
+    /// State-changing tool whose committed facts (including partial commits on error)
+    /// are emitted through `run_audited_tool` with cancellation protection after commit.
+    Audited,
+}
+
+/// Compile-time declaration tying every Vellux tool handler to its visibility policy.
+pub(crate) trait VelluxDeclaredTool: CoreToolRuntime {
+    const VISIBILITY: VelluxToolVisibility;
+}
+
+/// Unified return value for audited Vellux tools separating model output from
+/// factual user-visible timeline cards (supporting partial-commit cards on `Err`).
+struct VelluxToolOutcome {
+    result: Result<Box<dyn ToolOutput>, FunctionCallError>,
+    card: Option<VelluxCard>,
+}
+
+impl VelluxToolOutcome {
+    fn ok(value: &JsonValue, card: Option<VelluxCard>) -> Self {
+        Self {
+            result: Ok(JsonToolOutput::ok(value)),
+            card,
+        }
+    }
+
+    fn err(error: FunctionCallError, partial_card: Option<VelluxCard>) -> Self {
+        Self {
+            result: Err(error),
+            card: partial_card,
+        }
+    }
+}
+
+/// Unified execution wrapper for all `Audited` Vellux tools:
+/// - Rejects pre-cancelled invocations before side effects run;
+/// - Emits the factual `VelluxCard` (including partial commits on `Err`) on the
+///   originating session/turn while `finishes_on_cancellation()` shields post-commit emission.
+fn run_audited_tool<F>(
+    invocation: ToolInvocation,
+    tool_label: &'static str,
+    f: F,
+) -> codex_tools::ToolExecutorFuture<'static>
+where
+    F: FnOnce(
+            ToolInvocation,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = VelluxToolOutcome> + Send>>
+        + Send
+        + 'static,
+{
+    Box::pin(async move {
+        if invocation.cancellation_token.is_cancelled() {
+            return Err(FunctionCallError::RespondToModel(format!(
+                "{tool_label} cancelled before execution."
+            )));
+        }
+        let session = Arc::clone(&invocation.session);
+        let turn = Arc::clone(&invocation.step_context.turn);
+        let outcome = f(invocation).await;
+        if let Some(card) = outcome.card {
+            emit_vellux_card_turn_item(&session, &turn, card, /*is_steer*/ false).await;
+        }
+        outcome.result
+    })
+}
+
+fn tool_card(label: impl AsRef<str>, body: impl AsRef<str>) -> VelluxCard {
+    VelluxCard::new(VelluxCardKind::ToolActivity, label, body)
+}
+
 // ============================================================================
 // Mutually Exclusive Shared Task Graph Tools (`tasks_mode = "cc_task_graph"`)
 // ============================================================================
@@ -319,42 +405,78 @@ impl ToolExecutor<ToolInvocation> for TaskCreateHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let turn = invocation.step_context.turn.clone();
-            let cwd = state.effective_cwd(turn.config.cwd.as_path());
-            let args: TaskCreateArgs = extract_args(invocation.payload, "TaskCreate")?;
-            let hook_decision = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                turn.config.codex_home.as_path(),
-                &cwd,
-                VelluxHookEvent::TaskCreated,
-                "TaskCreate",
-                &args.subject,
-                json!({ "subject": args.subject, "description": args.description }),
-            )
-            .await;
-            let hook_gate = match hook_decision {
-                HookOutcomeDecision::Block { reason } | HookOutcomeDecision::Stop { reason } => {
-                    Err(reason)
+        run_audited_tool(invocation, "TaskCreate", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let turn = invocation.step_context.turn.clone();
+                let cwd = state.effective_cwd(turn.config.cwd.as_path());
+                let args: TaskCreateArgs = match extract_args(invocation.payload, "TaskCreate") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let hook_decision = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    turn.config.codex_home.as_path(),
+                    &cwd,
+                    VelluxHookEvent::TaskCreated,
+                    "TaskCreate",
+                    &args.subject,
+                    json!({ "subject": args.subject, "description": args.description }),
+                )
+                .await;
+                let hook_gate = match hook_decision {
+                    HookOutcomeDecision::Block { reason }
+                    | HookOutcomeDecision::Stop { reason } => Err(reason),
+                    _ => Ok(()),
+                };
+                if invocation.cancellation_token.is_cancelled() {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "TaskCreate cancelled before task creation.".to_string(),
+                        ),
+                        None,
+                    );
                 }
-                _ => Ok(()),
-            };
-            let mut graph = state
-                .task_graph
-                .lock()
-                .map_err(|_| FunctionCallError::RespondToModel("task graph lock poisoned".to_string()))?;
-            let created = graph
-                .create_task(args.subject, args.description, args.blocked_by, hook_gate)
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            Ok(JsonToolOutput::ok(&json!(created)))
+                let created = {
+                    let mut graph = match state.task_graph.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "task graph lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    match graph.create_task(args.subject, args.description, args.blocked_by, hook_gate)
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(e.to_string()),
+                                None,
+                            );
+                        }
+                    }
+                };
+                let card = tool_card(format!("Task · created #{}", created.id), &created.subject);
+                VelluxToolOutcome::ok(&json!(created), Some(card))
+            })
         })
     }
 }
 impl CoreToolRuntime for TaskCreateHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for TaskCreateHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 #[derive(Deserialize)]
@@ -406,108 +528,278 @@ impl ToolExecutor<ToolInvocation> for TaskUpdateHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let args: TaskUpdateArgs = extract_args(invocation.payload, "TaskUpdate")?;
-            if !args.add_blocked_by.is_empty() {
-                let mut graph = state.task_graph.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                })?;
-                for dep in &args.add_blocked_by {
-                    graph
-                        .add_dependency(&args.task_id, dep)
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                }
-            }
-            let caller = args.owner.unwrap_or_else(|| "root".to_string());
-            let mut unblocked = Vec::new();
-            if let Some(action) = args.action.as_deref() {
-                match action {
-                    "claim" => {
-                        let mut graph = state.task_graph.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                        })?;
-                        graph
-                            .claim_task(&args.task_id, caller)
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    }
-                    "complete" => {
-                        let ticket = {
-                            let mut graph = state.task_graph.lock().map_err(|_| {
-                                FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                            })?;
-                            graph
-                                .submit_for_completion(&args.task_id, &caller)
-                                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?
-                        };
-                        let turn = invocation.step_context.turn.clone();
-                        let cwd = state.effective_cwd(turn.config.cwd.as_path());
-                        let hook_decision =
-                            crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                                &invocation.session,
-                                turn.config.codex_home.as_path(),
-                                &cwd,
-                                VelluxHookEvent::TaskCompleted,
-                                "TaskUpdate",
-                                &args.task_id,
-                                json!({ "task_id": args.task_id, "owner": caller }),
-                            )
-                            .await;
-                        let gate_res = match hook_decision {
-                            HookOutcomeDecision::Block { reason }
-                            | HookOutcomeDecision::Stop { reason } => Err(reason),
-                            _ => Ok(()),
-                        };
-                        let mut graph = state.task_graph.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                        })?;
-                        unblocked = graph
-                            .finalize_completion(&ticket, gate_res)
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    }
-                    "release" => {
-                        let mut graph = state.task_graph.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                        })?;
-                        graph
-                            .release_owner(&args.task_id)
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    }
-                    "cancel" => {
-                        let mut graph = state.task_graph.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                        })?;
-                        graph
-                            .cancel_task(&args.task_id)
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    }
-                    other => {
-                        return Err(FunctionCallError::RespondToModel(format!(
-                            "unsupported TaskUpdate action `{other}`"
-                        )));
+        run_audited_tool(invocation, "TaskUpdate", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let args: TaskUpdateArgs = match extract_args(invocation.payload, "TaskUpdate") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let mut added_deps: Vec<String> = Vec::new();
+                if !args.add_blocked_by.is_empty() {
+                    let mut graph = match state.task_graph.lock() {
+                        Ok(g) => g,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "task graph lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    for dep in &args.add_blocked_by {
+                        let already_present = graph
+                            .get(&args.task_id)
+                            .is_some_and(|t| t.blocked_by.contains(dep));
+                        if let Err(e) = graph.add_dependency(&args.task_id, dep) {
+                            let partial = (!added_deps.is_empty()).then(|| {
+                                tool_card(
+                                    format!("Task · partially updated #{}", args.task_id),
+                                    format!(
+                                        "added dependencies: {}; failed on `{dep}`: {e}",
+                                        added_deps.join(", ")
+                                    ),
+                                )
+                            });
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(e.to_string()),
+                                partial,
+                            );
+                        }
+                        if !already_present {
+                            added_deps.push(dep.clone());
+                        }
                     }
                 }
-            }
-            let task = {
-                let graph = state.task_graph.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("task graph lock poisoned".to_string())
-                })?;
-                graph
-                    .get(&args.task_id)
-                    .cloned()
-                    .ok_or_else(|| FunctionCallError::RespondToModel("task not found".to_string()))?
-            };
-            Ok(JsonToolOutput::ok(&json!({
-                "task": task,
-                "newly_unblocked": unblocked,
-            })))
+                let partial_card = |err_msg: &str| {
+                    (!added_deps.is_empty()).then(|| {
+                        tool_card(
+                            format!("Task · partially updated #{}", args.task_id),
+                            format!(
+                                "added dependencies: {}; action failed: {err_msg}",
+                                added_deps.join(", ")
+                            ),
+                        )
+                    })
+                };
+                let caller = args.owner.unwrap_or_else(|| "root".to_string());
+                let mut unblocked = Vec::new();
+                let mut action_changed = false;
+                if let Some(action) = args.action.as_deref() {
+                    match action {
+                        "claim" => {
+                            let res = state
+                                .task_graph
+                                .lock()
+                                .map_err(|_| "task graph lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    g.claim_task(&args.task_id, caller)
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string())
+                                });
+                            if let Err(e) = res {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(e.clone()),
+                                    partial_card(&e),
+                                );
+                            }
+                            action_changed = true;
+                        }
+                        "complete" => {
+                            struct CompletionTicketRollback<'a> {
+                                graph: &'a Mutex<SharedTaskGraph>,
+                                ticket: Option<vellux_tools::CompletionGateTicket>,
+                            }
+                            impl Drop for CompletionTicketRollback<'_> {
+                                fn drop(&mut self) {
+                                    if let Some(ticket) = self.ticket.take()
+                                        && let Ok(mut g) = self.graph.lock()
+                                    {
+                                        let _ = g.finalize_completion(
+                                            &ticket,
+                                            Err("TaskUpdate cancelled".to_string()),
+                                        );
+                                    }
+                                }
+                            }
+                            let ticket = match state
+                                .task_graph
+                                .lock()
+                                .map_err(|_| "task graph lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    g.submit_for_completion(&args.task_id, &caller)
+                                        .map_err(|e| e.to_string())
+                                }) {
+                                Ok(t) => t,
+                                Err(e) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(e.clone()),
+                                        partial_card(&e),
+                                    );
+                                }
+                            };
+                            let mut ticket_guard = CompletionTicketRollback {
+                                graph: &state.task_graph,
+                                ticket: Some(ticket),
+                            };
+                            let turn = invocation.step_context.turn.clone();
+                            let cwd = state.effective_cwd(turn.config.cwd.as_path());
+                            let hook_decision = tokio::select! {
+                                biased;
+                                _ = invocation.cancellation_token.cancelled() => {
+                                    drop(ticket_guard);
+                                    let msg = "TaskUpdate cancelled while awaiting TaskCompleted hook".to_string();
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(msg.clone()),
+                                        partial_card(&msg),
+                                    );
+                                }
+                                dec = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                                    &invocation.session,
+                                    turn.config.codex_home.as_path(),
+                                    &cwd,
+                                    VelluxHookEvent::TaskCompleted,
+                                    "TaskUpdate",
+                                    &args.task_id,
+                                    json!({ "task_id": args.task_id, "owner": caller }),
+                                ) => dec,
+                            };
+                            if invocation.cancellation_token.is_cancelled() {
+                                drop(ticket_guard);
+                                let msg = "TaskUpdate cancelled before finalizing completion".to_string();
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(msg.clone()),
+                                    partial_card(&msg),
+                                );
+                            }
+                            let gate_res = match hook_decision {
+                                HookOutcomeDecision::Block { reason }
+                                | HookOutcomeDecision::Stop { reason } => Err(reason),
+                                _ => Ok(()),
+                            };
+                            let ticket = ticket_guard
+                                .ticket
+                                .take()
+                                .unwrap_or_else(|| unreachable!("ticket guard still holds ticket"));
+                            let res = state
+                                .task_graph
+                                .lock()
+                                .map_err(|_| "task graph lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    g.finalize_completion(&ticket, gate_res)
+                                        .map_err(|e| e.to_string())
+                                });
+                            match res {
+                                Ok(u) => {
+                                    unblocked = u;
+                                    action_changed = true;
+                                }
+                                Err(e) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(e.clone()),
+                                        partial_card(&e),
+                                    );
+                                }
+                            }
+                        }
+                        "release" => {
+                            let res = state
+                                .task_graph
+                                .lock()
+                                .map_err(|_| "task graph lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    let had_owner = g
+                                        .get(&args.task_id)
+                                        .is_some_and(|t| t.owner.is_some());
+                                    g.release_owner(&args.task_id)
+                                        .map(|_| had_owner)
+                                        .map_err(|e| e.to_string())
+                                });
+                            match res {
+                                Ok(changed) => action_changed = changed,
+                                Err(e) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(e.clone()),
+                                        partial_card(&e),
+                                    );
+                                }
+                            }
+                        }
+                        "cancel" => {
+                            let res = state
+                                .task_graph
+                                .lock()
+                                .map_err(|_| "task graph lock poisoned".to_string())
+                                .and_then(|mut g| {
+                                    g.cancel_task(&args.task_id)
+                                        .map(|_| ())
+                                        .map_err(|e| e.to_string())
+                                });
+                            if let Err(e) = res {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(e.clone()),
+                                    partial_card(&e),
+                                );
+                            }
+                            action_changed = true;
+                        }
+                        other => {
+                            let msg = format!("unsupported TaskUpdate action `{other}`");
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(msg.clone()),
+                                partial_card(&msg),
+                            );
+                        }
+                    }
+                }
+                let task = match state.task_graph.lock() {
+                    Ok(graph) => match graph.get(&args.task_id).cloned() {
+                        Some(t) => t,
+                        None => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel("task not found".to_string()),
+                                partial_card("task not found"),
+                            );
+                        }
+                    },
+                    Err(_) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(
+                                "task graph lock poisoned".to_string(),
+                            ),
+                            partial_card("task graph lock poisoned"),
+                        );
+                    }
+                };
+                let card = (!added_deps.is_empty() || action_changed).then(|| {
+                    tool_card(
+                        format!("Task · #{} → {:?}", task.id, task.status),
+                        &task.subject,
+                    )
+                });
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "task": task,
+                        "newly_unblocked": unblocked,
+                    }),
+                    card,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for TaskUpdateHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for TaskUpdateHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 impl ToolExecutor<ToolInvocation> for TaskListHandler {
@@ -686,52 +978,98 @@ impl ToolExecutor<ToolInvocation> for EditToolHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
-            let turn_id = invocation.step_context.turn.sub_id.clone();
-            let args: EditArgs = extract_args(invocation.payload, "Edit")?;
-            let target = resolve_path(&cwd, &args.file_path);
-            let res = {
-                let mut tracker = state
-                    .read_tracker
-                    .lock()
-                    .map_err(|_| FunctionCallError::RespondToModel("read tracker lock poisoned".to_string()))?;
-                let mut checkpoints = state
-                    .checkpoints
-                    .lock()
-                    .map_err(|_| FunctionCallError::RespondToModel("checkpoints lock poisoned".to_string()))?;
-                edit_file_structured(
-                    &cwd,
-                    &target,
-                    &args.old_string,
-                    &args.new_string,
-                    args.replace_all,
-                    true,
-                    &[],
-                    &turn_id,
-                    "root",
-                    1,
-                    &mut tracker,
-                    &mut checkpoints,
+        run_audited_tool(invocation, "Edit", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
+                let turn_id = invocation.step_context.turn.sub_id.clone();
+                let args: EditArgs = match extract_args(invocation.payload, "Edit") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let target = resolve_path(&cwd, &args.file_path);
+                let res = {
+                    let mut tracker = match state.read_tracker.lock() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "read tracker lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    let mut checkpoints = match state.checkpoints.lock() {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "checkpoints lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    match edit_file_structured(
+                        &cwd,
+                        &target,
+                        &args.old_string,
+                        &args.new_string,
+                        args.replace_all,
+                        true,
+                        &[],
+                        &turn_id,
+                        "root",
+                        1,
+                        &mut tracker,
+                        &mut checkpoints,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(e.to_string()),
+                                None,
+                            );
+                        }
+                    }
+                };
+                // Emit factual card immediately after atomic write commits so a slow
+                // post-commit FileChanged hook cannot cause card loss on forced turn abort.
+                let card = tool_card(
+                    format!("Edit · {}", args.file_path),
+                    format!("{} replacement(s)", res.replacements),
+                );
+                emit_vellux_card_turn_item(
+                    &invocation.session,
+                    &invocation.step_context.turn,
+                    card,
+                    /*is_steer*/ false,
                 )
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?
-            };
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                invocation.step_context.turn.config.codex_home.as_path(),
-                &cwd,
-                VelluxHookEvent::FileChanged,
-                "Edit",
-                &args.file_path,
-                json!({ "file_path": target, "tool": "Edit" }),
-            )
-            .await;
-            Ok(JsonToolOutput::ok(&json!(res)))
+                .await;
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    invocation.step_context.turn.config.codex_home.as_path(),
+                    &cwd,
+                    VelluxHookEvent::FileChanged,
+                    "Edit",
+                    &args.file_path,
+                    json!({ "file_path": target, "tool": "Edit" }),
+                )
+                .await;
+                VelluxToolOutcome::ok(&json!(res), None)
+            })
         })
     }
 }
-impl CoreToolRuntime for EditToolHandler {}
+impl CoreToolRuntime for EditToolHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+}
+impl VelluxDeclaredTool for EditToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
+}
 
 #[derive(Deserialize)]
 struct WriteArgs {
@@ -761,50 +1099,96 @@ impl ToolExecutor<ToolInvocation> for WriteToolHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
-            let turn_id = invocation.step_context.turn.sub_id.clone();
-            let args: WriteArgs = extract_args(invocation.payload, "Write")?;
-            let target = resolve_path(&cwd, &args.file_path);
-            let res = {
-                let mut tracker = state
-                    .read_tracker
-                    .lock()
-                    .map_err(|_| FunctionCallError::RespondToModel("read tracker lock poisoned".to_string()))?;
-                let mut checkpoints = state
-                    .checkpoints
-                    .lock()
-                    .map_err(|_| FunctionCallError::RespondToModel("checkpoints lock poisoned".to_string()))?;
-                write_file_structured(
-                    &cwd,
-                    &target,
-                    &args.content,
-                    true,
-                    &[],
-                    &turn_id,
-                    "root",
-                    1,
-                    &mut tracker,
-                    &mut checkpoints,
+        run_audited_tool(invocation, "Write", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
+                let turn_id = invocation.step_context.turn.sub_id.clone();
+                let args: WriteArgs = match extract_args(invocation.payload, "Write") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let target = resolve_path(&cwd, &args.file_path);
+                let existed_before = target.exists();
+                let res = {
+                    let mut tracker = match state.read_tracker.lock() {
+                        Ok(t) => t,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "read tracker lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    let mut checkpoints = match state.checkpoints.lock() {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "checkpoints lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    match write_file_structured(
+                        &cwd,
+                        &target,
+                        &args.content,
+                        true,
+                        &[],
+                        &turn_id,
+                        "root",
+                        1,
+                        &mut tracker,
+                        &mut checkpoints,
+                    ) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(e.to_string()),
+                                None,
+                            );
+                        }
+                    }
+                };
+                let action = if existed_before { "overwrote" } else { "created" };
+                let card = tool_card(
+                    format!("Write · {action} {}", args.file_path),
+                    format!("{} bytes", args.content.len()),
+                );
+                emit_vellux_card_turn_item(
+                    &invocation.session,
+                    &invocation.step_context.turn,
+                    card,
+                    /*is_steer*/ false,
                 )
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?
-            };
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                invocation.step_context.turn.config.codex_home.as_path(),
-                &cwd,
-                VelluxHookEvent::FileChanged,
-                "Write",
-                &args.file_path,
-                json!({ "file_path": target, "tool": "Write" }),
-            )
-            .await;
-            Ok(JsonToolOutput::ok(&json!(res)))
+                .await;
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    invocation.step_context.turn.config.codex_home.as_path(),
+                    &cwd,
+                    VelluxHookEvent::FileChanged,
+                    "Write",
+                    &args.file_path,
+                    json!({ "file_path": target, "tool": "Write" }),
+                )
+                .await;
+                VelluxToolOutcome::ok(&json!(res), None)
+            })
         })
     }
 }
-impl CoreToolRuntime for WriteToolHandler {}
+impl CoreToolRuntime for WriteToolHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+}
+impl VelluxDeclaredTool for WriteToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
+}
 
 #[derive(Deserialize)]
 struct GrepArgs {
@@ -1038,13 +1422,13 @@ impl ToolExecutor<ToolInvocation> for TaskOutputHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "TaskOutput".to_string(),
-            description: "Reads incremental or final stdout/stderr output from a managed background task (such as a `Monitor`) starting at `offset` bytes. Pass `next_offset` from the prior call to tail incrementally.".to_string(),
+            description: "Reads bounded incremental or final stdout/stderr pages (up to 32 KiB per call) from a managed background task (such as a `Monitor`) starting at `offset` bytes. Pass `next_offset` from the prior call to tail incrementally; repeat while `has_more` is true.".to_string(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
                 BTreeMap::from([
                     ("task_id".to_string(), JsonSchema::string(Some("Background task ID returned by Monitor or `<task-notification>`".to_string()))),
-                    ("offset".to_string(), JsonSchema::number(Some("Byte offset to start reading from (default 0)".to_string()))),
+                    ("offset".to_string(), JsonSchema::number(Some("Absolute byte offset to start reading from (default 0)".to_string()))),
                 ]),
                 Some(vec!["task_id".to_string()]),
                 Some(false.into()),
@@ -1053,6 +1437,7 @@ impl ToolExecutor<ToolInvocation> for TaskOutputHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
+        const MAX_TASK_OUTPUT_PAGE_BYTES: usize = 32 * 1024;
         Box::pin(async move {
             let state = VelluxToolsState::for_invocation(&invocation);
             let args: TaskOutputArgs = extract_args(invocation.payload, "TaskOutput")?;
@@ -1061,7 +1446,7 @@ impl ToolExecutor<ToolInvocation> for TaskOutputHandler {
                 .lock()
                 .map_err(|_| FunctionCallError::RespondToModel("bg tasks lock poisoned".to_string()))?;
             let chunk = reg
-                .read_output(&args.task_id, args.offset)
+                .read_output_bounded(&args.task_id, args.offset, MAX_TASK_OUTPUT_PAGE_BYTES)
                 .ok_or_else(|| FunctionCallError::RespondToModel(format!("background task `{}` not found", args.task_id)))?;
             Ok(JsonToolOutput::ok(&json!({
                 "task_id": chunk.task_id,
@@ -1069,6 +1454,7 @@ impl ToolExecutor<ToolInvocation> for TaskOutputHandler {
                 "start_offset": chunk.start_offset,
                 "next_offset": chunk.next_offset,
                 "output_truncated": chunk.output_truncated,
+                "has_more": chunk.has_more,
                 "content": chunk.content,
             })))
         })
@@ -1080,25 +1466,132 @@ impl CoreToolRuntime for TaskOutputHandler {
     }
 }
 
-pub(crate) async fn deliver_background_notification(session: &Arc<Session>, source_name: &str, xml_body: String) {
-    if source_name != "vellux_hook" {
-        let cfg = session.get_config().await;
-        if cfg.vellux.uses_hooks() {
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                session,
-                cfg.codex_home.as_path(),
-                cfg.cwd.as_path(),
-                VelluxHookEvent::Notification,
-                source_name,
-                source_name,
-                json!({ "source": source_name, "body": xml_body }),
-            )
-            .await;
+pub(crate) async fn deliver_background_notification(
+    session: &Arc<Session>,
+    source_name: &str,
+    xml_body: String,
+    card: Option<VelluxCard>,
+) {
+    deliver_background_notification_inner(session, source_name, xml_body, card, None, None).await;
+}
+
+async fn deliver_channel_background_notification(
+    session: &Arc<Session>,
+    xml_body: String,
+    card: VelluxCard,
+    epoch: vellux_core::ChannelBindingEpoch,
+    delivery_id: String,
+) {
+    deliver_background_notification_inner(
+        session,
+        "vellux_channel",
+        xml_body,
+        Some(card),
+        Some(epoch),
+        Some(delivery_id),
+    )
+    .await;
+}
+
+pub(crate) fn is_channel_binding_epoch_still_valid(
+    session: &Session,
+    epoch: &vellux_core::ChannelBindingEpoch,
+) -> bool {
+    let state = VelluxToolsState::for_session(session);
+    state
+        .channel_bindings
+        .lock()
+        .ok()
+        .is_some_and(|bindings| bindings.validate_epoch(epoch, true).is_ok())
+}
+
+pub(crate) fn release_channel_stale_reservation(
+    session: &Session,
+    delivery_id: &str,
+    reason: &str,
+) {
+    let state = VelluxToolsState::for_session(session);
+    if let Ok(mut deliveries) = state.channel_deliveries.lock() {
+        deliveries.release_stale_reservation(delivery_id, reason);
+    }
+}
+
+pub(crate) fn mark_channel_delivery_consumed(session: &Session, delivery_id: &str, turn_id: &str) {
+    let state = VelluxToolsState::for_session(session);
+    if let Ok(mut deliveries) = state.channel_deliveries.lock() {
+        deliveries.mark_recorded_in_turn(delivery_id, turn_id);
+    }
+}
+
+async fn emit_deferred_queued_warning(session: &Session, sub_id: String, label: &str, reason: &str) {
+    // Emit a compact single-line status warning without duplicating the full message body
+    // so live chat does not show duplicate full cards once the message is later consumed.
+    session
+        .send_event_raw(Event {
+            id: sub_id,
+            msg: EventMsg::Warning(WarningEvent {
+                message: format!("Vellux queued notification ({label}): {reason}"),
+            }),
+        })
+        .await;
+}
+
+/// Emits a compact one-line queued notice for any unnotified Vellux mailbox notifications
+/// remaining in the mailbox when the session is interrupted or idle without auto-waking.
+pub(crate) fn notify_deferred_queued_mail_if_needed(
+    session: &Arc<Session>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+    Box::pin(async move {
+        let deferred_reason =
+            if session.is_interrupted() && !session.has_outstanding_durable_sleep() {
+                Some("queued while interrupted (send a prompt to process)")
+            } else if session.input_queue.has_pending_mailbox_items()
+                && session.active_turn.lock().await.is_none()
+            {
+                Some("queued (not started automatically; send a prompt to process)")
+            } else {
+                None
+            };
+        let Some(reason) = deferred_reason else {
+            return;
+        };
+        let unnotified = session.input_queue.take_unnotified_vellux_mailbox_cards();
+        for (card, epoch) in unnotified {
+            if let Some(ref ep) = epoch
+                && !is_channel_binding_epoch_still_valid(session, ep)
+            {
+                continue;
+            }
+            let sub_id = format!("vellux-q-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+            emit_deferred_queued_warning(session, sub_id, &card.label, reason).await;
         }
+    })
+}
+
+async fn deliver_background_notification_inner(
+    session: &Arc<Session>,
+    source_name: &str,
+    xml_body: String,
+    card: Option<VelluxCard>,
+    channel_epoch: Option<vellux_core::ChannelBindingEpoch>,
+    channel_delivery_id: Option<String>,
+) {
+    if let Some(ref epoch) = channel_epoch
+        && !is_channel_binding_epoch_still_valid(session, epoch)
+    {
+        if let Some(ref delivery_id) = channel_delivery_id {
+            release_channel_stale_reservation(
+                session,
+                delivery_id,
+                "channel binding epoch expired before enqueue",
+            );
+        }
+        return;
     }
     let author = AgentPath::root()
         .join(source_name)
         .unwrap_or_else(|_| AgentPath::root());
+    let hook_xml = xml_body.clone();
     let comm = InterAgentCommunication::new(
         author,
         AgentPath::root(),
@@ -1106,14 +1599,46 @@ pub(crate) async fn deliver_background_notification(session: &Arc<Session>, sour
         xml_body,
         true,
     );
+    let mut pending = crate::PendingAgentMessage::from(comm);
+    if let Some(card) = card {
+        pending = pending.with_vellux_card(card);
+    }
+    if let Some(epoch) = channel_epoch {
+        pending = pending.with_channel_binding_epoch(epoch);
+    }
+    if let Some(delivery_id) = channel_delivery_id {
+        pending = pending.with_channel_delivery_id(delivery_id);
+    }
     let sub_id = format!("vellux-bg-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+    // Enqueue immediately BEFORE spawning the fire-and-forget Notification hook so
+    // session shutdown never misses an already-received message while a hook runs.
     crate::session::handlers::inter_agent_communication(
         session,
         sub_id,
-        comm.into(),
+        pending,
         TurnStartOptions::default(),
     )
     .await;
+    notify_deferred_queued_mail_if_needed(session).await;
+    if source_name != "vellux_hook" {
+        let hook_session = Arc::clone(session);
+        let hook_source = source_name.to_string();
+        tokio::spawn(async move {
+            let cfg = hook_session.get_config().await;
+            if cfg.vellux.uses_hooks() {
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &hook_session,
+                    cfg.codex_home.as_path(),
+                    cfg.cwd.as_path(),
+                    VelluxHookEvent::Notification,
+                    &hook_source,
+                    &hook_source,
+                    json!({ "source": hook_source, "body": hook_xml }),
+                )
+                .await;
+            }
+        });
+    }
 }
 
 fn is_worktree_trusted(config: &crate::config::Config, worktree_root: &std::path::Path) -> bool {
@@ -1265,7 +1790,18 @@ fn ensure_cron_scheduler_running(state: &Arc<VelluxToolsState>, session: &Arc<Se
                                 "<task-notification>\n  <task-id>{}</task-id>\n  <delivery-id>{}-min-{}</delivery-id>\n  <status>completed</status>\n  <summary>Scheduled cron occurrence due</summary>\n  <result>{}</result>\n</task-notification>",
                                 occ.job_id, occ.job_id, occ.occurrence_minute, occ.prompt
                             );
-                            deliver_background_notification(&live_session, "vellux_cron", xml).await;
+                            let card = VelluxCard::new(
+                                VelluxCardKind::CronTriggered,
+                                &occ.job_id,
+                                &occ.prompt,
+                            );
+                            deliver_background_notification(
+                                &live_session,
+                                "vellux_cron",
+                                xml,
+                                Some(card),
+                            )
+                            .await;
                         }
                     }
                 }
@@ -1298,37 +1834,57 @@ impl ToolExecutor<ToolInvocation> for TaskStopHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let args: TaskStopArgs = extract_args(invocation.payload, "TaskStop")?;
-            let stopped = {
-                let mut reg = state.bg_tasks.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("bg tasks lock poisoned".to_string())
-                })?;
-                reg.request_stop(&args.task_id)
-            };
-            let cancelled_process = state
-                .active_monitors
-                .lock()
-                .ok()
-                .and_then(|mut map| map.remove(&args.task_id))
-                .map(|token| {
-                    token.cancel();
-                    true
-                })
-                .unwrap_or(false);
-            Ok(JsonToolOutput::ok(&json!({
-                "task_id": args.task_id,
-                "stop_requested": stopped,
-                "process_cancelled": cancelled_process,
-            })))
+        run_audited_tool(invocation, "TaskStop", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let args: TaskStopArgs = match extract_args(invocation.payload, "TaskStop") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let stopped = match state.bg_tasks.lock() {
+                    Ok(mut reg) => reg.request_stop(&args.task_id),
+                    Err(_) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel("bg tasks lock poisoned".to_string()),
+                            None,
+                        );
+                    }
+                };
+                let cancelled_process = state
+                    .active_monitors
+                    .lock()
+                    .ok()
+                    .and_then(|mut map| map.remove(&args.task_id))
+                    .map(|token| {
+                        token.cancel();
+                        true
+                    })
+                    .unwrap_or(false);
+                let card = stopped
+                    .then(|| tool_card(format!("TaskStop · stop requested {}", args.task_id), ""));
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "task_id": args.task_id,
+                        "stop_requested": stopped,
+                        "process_cancelled": cancelled_process,
+                    }),
+                    card,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for TaskStopHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for TaskStopHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 #[derive(Deserialize)]
@@ -1347,7 +1903,7 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
     fn spec(&self) -> ToolSpec {
         ToolSpec::Function(ResponsesApiTool {
             name: "Monitor".to_string(),
-            description: "Spawns a background shell watcher whose stdout lines stream into `TaskOutput` and emit `<task-notification>` events; stops when the process exits or `TaskStop` is called.".to_string(),
+            description: "Spawns a background shell watcher whose stdout lines stream into `TaskOutput` (256 KiB rolling buffer) and emit batched `<task-notification>` events (up to 100 batches; poll `TaskOutput` if the cap is reached); stops when the process exits or `TaskStop` is called.".to_string(),
             strict: false,
             defer_loading: None,
             parameters: JsonSchema::object(
@@ -1363,34 +1919,46 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
-            let thread_id = invocation
-                .session
-                .services
-                .thread_extension_data
-                .level_id()
-                .to_string();
-            let args: MonitorArgs = extract_args(invocation.payload, "Monitor")?;
-            let task_id = format!("mon-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-            let attempt_id = uuid::Uuid::new_v4().to_string();
-            let desc = args
-                .description
-                .unwrap_or_else(|| format!("Monitor: {}", args.command));
-            let registered = {
-                let mut reg = state.bg_tasks.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("bg tasks lock poisoned".to_string())
-                })?;
-                reg.register(
-                    task_id.clone(),
-                    attempt_id,
-                    thread_id,
-                    BackgroundTaskKind::Monitor,
-                    desc,
-                )
-                .clone()
-            };
+        run_audited_tool(invocation, "Monitor", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let cwd = state.effective_cwd(invocation.step_context.turn.config.cwd.as_path());
+                let thread_id = invocation
+                    .session
+                    .services
+                    .thread_extension_data
+                    .level_id()
+                    .to_string();
+                let args: MonitorArgs = match extract_args(invocation.payload, "Monitor") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let task_id = format!("mon-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+                let attempt_id = uuid::Uuid::new_v4().to_string();
+                let desc = args
+                    .description
+                    .unwrap_or_else(|| format!("Monitor: {}", args.command));
+                let registered = {
+                    let mut reg = match state.bg_tasks.lock() {
+                        Ok(r) => r,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "bg tasks lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    reg.register(
+                        task_id.clone(),
+                        attempt_id,
+                        thread_id,
+                        BackgroundTaskKind::Monitor,
+                        desc,
+                    )
+                    .clone()
+                };
 
             let cancel = CancellationToken::new();
             if let Ok(mut map) = state.active_monitors.lock() {
@@ -1419,6 +1987,9 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
                     .kill_on_drop(true);
 
                 let Ok(mut child) = cmd.spawn() else {
+                    if let Ok(mut map) = state_bg.active_monitors.lock() {
+                        map.remove(&tid_bg);
+                    }
                     let xml = state_bg.bg_tasks.lock().ok().and_then(|mut reg| {
                         reg.emit_notification(
                             &tid_bg,
@@ -1430,10 +2001,13 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
                         .map(|n| n.render_xml())
                     });
                     if let (Some(sess), Some(body)) = (weak_session.upgrade(), xml) {
-                        deliver_background_notification(&sess, "vellux_monitor", body).await;
-                    }
-                    if let Ok(mut map) = state_bg.active_monitors.lock() {
-                        map.remove(&tid_bg);
+                        let card = VelluxCard::new(
+                            VelluxCardKind::MonitorEvent,
+                            &tid_bg,
+                            "Monitor command failed to spawn",
+                        );
+                        deliver_background_notification(&sess, "vellux_monitor", body, Some(card))
+                            .await;
                     }
                     return;
                 };
@@ -1441,12 +2015,90 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
                 let Some(stdout) = child.stdout.take() else {
                     return;
                 };
+                const MONITOR_BATCH_WINDOW: Duration = Duration::from_millis(500);
+                const MONITOR_BATCH_MAX_LINES: usize = 20;
+                const MONITOR_MAX_EVENT_BATCHES: usize = 100;
+
                 let mut lines = BufReader::new(stdout).lines();
                 let deadline = timeout_ms.map(|ms| tokio::time::Instant::now() + Duration::from_millis(ms));
+                let mut buffered_lines: Vec<String> = Vec::new();
+                let mut flush_deadline: Option<tokio::time::Instant> = None;
+                let mut emitted_batches: usize = 0;
+                let mut suppressed_lines: usize = 0;
+
+                let flush_batch = |batch: &mut Vec<String>,
+                                   emitted: &mut usize,
+                                   suppressed: &mut usize,
+                                   state_bg: &Arc<VelluxToolsState>,
+                                   tid_bg: &str|
+                 -> Option<(String, VelluxCard)> {
+                    if batch.is_empty() {
+                        return None;
+                    }
+                    let count = batch.len();
+                    if *emitted >= MONITOR_MAX_EVENT_BATCHES {
+                        *suppressed = suppressed.saturating_add(count);
+                        batch.clear();
+                        return None;
+                    }
+                    let hit_cap = *emitted + 1 == MONITOR_MAX_EVENT_BATCHES;
+                    let cap_header = "[Notification cap (100 batches) reached; poll TaskOutput (256 KiB rolling buffer) for further output]";
+                    let joined = batch.join("\n");
+                    let summary = if count == 1 {
+                        if hit_cap {
+                            format!("Monitor event (notification cap reached; poll TaskOutput): {}", batch[0])
+                        } else {
+                            format!("Monitor event: {}", batch[0])
+                        }
+                    } else if hit_cap {
+                        format!("Monitor events ({count} lines; notification cap reached; poll TaskOutput)")
+                    } else {
+                        format!("Monitor events ({count} lines)")
+                    };
+                    let xml_result = if hit_cap {
+                        format!("{cap_header}\n{joined}")
+                    } else {
+                        joined.clone()
+                    };
+                    // Only drain batch & increment emitted AFTER the registry accepts Running;
+                    // if TaskStop already moved the task to Stopping, keep batch for terminal flush.
+                    let xml = state_bg.bg_tasks.lock().ok().and_then(|mut reg| {
+                        reg.emit_notification(
+                            tid_bg,
+                            TaskLifecycleState::Running,
+                            summary,
+                            Some(xml_result),
+                            None,
+                        )
+                        .map(|n| n.render_xml())
+                    })?;
+                    batch.clear();
+                    *emitted += 1;
+                    let card_body = if hit_cap {
+                        if count == 1 {
+                            format!("{cap_header}\n{joined}")
+                        } else {
+                            format!("{cap_header}\n({count} lines)\n{joined}")
+                        }
+                    } else if count == 1 {
+                        joined
+                    } else {
+                        format!("({count} lines)\n{joined}")
+                    };
+                    let card = VelluxCard::new(VelluxCardKind::MonitorEvent, tid_bg, card_body);
+                    Some((xml, card))
+                };
 
                 let terminal_state = loop {
                     let sleep_fut = async {
                         if let Some(d) = deadline {
+                            tokio::time::sleep_until(d).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    };
+                    let flush_fut = async {
+                        if let Some(d) = flush_deadline {
                             tokio::time::sleep_until(d).await;
                         } else {
                             std::future::pending::<()>().await;
@@ -1461,25 +2113,61 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
                             let _ = child.kill().await;
                             break TaskLifecycleState::TimedOut;
                         }
+                        _ = flush_fut => {
+                            flush_deadline = None;
+                            if let Some((body, card)) = flush_batch(
+                                &mut buffered_lines,
+                                &mut emitted_batches,
+                                &mut suppressed_lines,
+                                &state_bg,
+                                &tid_bg,
+                            ) && let Some(sess) = weak_session.upgrade()
+                            {
+                                deliver_background_notification(&sess, "vellux_monitor", body, Some(card)).await;
+                            }
+                        }
                         line_res = lines.next_line() => {
                             match line_res {
                                 Ok(Some(line)) => {
-                                    let xml = state_bg.bg_tasks.lock().ok().and_then(|mut reg| {
+                                    if let Ok(mut reg) = state_bg.bg_tasks.lock() {
                                         reg.append_output(&tid_bg, &format!("{line}\n"));
-                                        reg.emit_notification(
+                                    }
+                                    buffered_lines.push(line);
+                                    if buffered_lines.len() >= MONITOR_BATCH_MAX_LINES {
+                                        flush_deadline = None;
+                                        if let Some((body, card)) = flush_batch(
+                                            &mut buffered_lines,
+                                            &mut emitted_batches,
+                                            &mut suppressed_lines,
+                                            &state_bg,
                                             &tid_bg,
-                                            TaskLifecycleState::Running,
-                                            format!("Monitor event: {line}"),
-                                            Some(line),
-                                            None,
-                                        )
-                                        .map(|n| n.render_xml())
-                                    });
-                                    if let (Some(sess), Some(body)) = (weak_session.upgrade(), xml) {
-                                        deliver_background_notification(&sess, "vellux_monitor", body).await;
+                                        ) && let Some(sess) = weak_session.upgrade()
+                                        {
+                                            deliver_background_notification(&sess, "vellux_monitor", body, Some(card)).await;
+                                        }
+                                    } else if flush_deadline.is_none() {
+                                        flush_deadline = Some(tokio::time::Instant::now() + MONITOR_BATCH_WINDOW);
                                     }
                                 }
                                 Ok(None) => {
+                                    // Flush any buffered lines immediately when stdout closes
+                                    // while the child process continues running.
+                                    if let Some((body, card)) = flush_batch(
+                                        &mut buffered_lines,
+                                        &mut emitted_batches,
+                                        &mut suppressed_lines,
+                                        &state_bg,
+                                        &tid_bg,
+                                    ) && let Some(sess) = weak_session.upgrade()
+                                    {
+                                        deliver_background_notification(
+                                            &sess,
+                                            "vellux_monitor",
+                                            body,
+                                            Some(card),
+                                        )
+                                        .await;
+                                    }
                                     let wait_sleep = async {
                                         if let Some(d) = deadline {
                                             tokio::time::sleep_until(d).await;
@@ -1510,36 +2198,80 @@ impl ToolExecutor<ToolInvocation> for MonitorHandler {
                     }
                 };
 
+                // Fold any remaining buffered lines directly into the single terminal notification
+                // so we never emit a late `Running` notification or regress `Stopping -> Running`.
+                let trailing_output = if buffered_lines.is_empty() {
+                    None
+                } else if emitted_batches >= MONITOR_MAX_EVENT_BATCHES {
+                    suppressed_lines = suppressed_lines.saturating_add(buffered_lines.len());
+                    buffered_lines.clear();
+                    None
+                } else {
+                    Some(std::mem::take(&mut buffered_lines).join("\n"))
+                };
+
+                let exit_summary = if suppressed_lines > 0 {
+                    format!(
+                        "Monitor exited ({terminal_state:?}; {suppressed_lines} additional output line(s) suppressed after batch cap; use TaskOutput to inspect)"
+                    )
+                } else {
+                    format!("Monitor exited ({terminal_state:?})")
+                };
+                if let Ok(mut map) = state_bg.active_monitors.lock() {
+                    map.remove(&tid_bg);
+                }
                 let terminal_xml = state_bg.bg_tasks.lock().ok().and_then(|mut reg| {
                     reg.emit_notification(
                         &tid_bg,
                         terminal_state,
-                        format!("Monitor exited ({terminal_state:?})"),
-                        None,
+                        exit_summary.clone(),
+                        trailing_output.clone(),
                         None,
                     )
                     .map(|n| n.render_xml())
                 });
                 if let (Some(sess), Some(body)) = (weak_session.upgrade(), terminal_xml) {
-                    deliver_background_notification(&sess, "vellux_monitor", body).await;
-                }
-                if let Ok(mut map) = state_bg.active_monitors.lock() {
-                    map.remove(&tid_bg);
+                    let card_body = match trailing_output {
+                        Some(ref tail) => format!("{exit_summary}\n{tail}"),
+                        None => exit_summary.clone(),
+                    };
+                    let card = VelluxCard::new(
+                        VelluxCardKind::MonitorEvent,
+                        &tid_bg,
+                        card_body,
+                    );
+                    deliver_background_notification(&sess, "vellux_monitor", body, Some(card))
+                        .await;
                 }
             });
 
-            Ok(JsonToolOutput::ok(&json!({
-                "task_id": registered.task_id,
-                "kind": registered.kind,
-                "state": registered.state,
-                "timeout_ms": args.timeout_ms,
-                "command": args.command,
-                "spawned": true,
-            })))
+            let card = tool_card(
+                format!("Monitor · starting {}", registered.task_id),
+                &args.command,
+            );
+            VelluxToolOutcome::ok(
+                &json!({
+                    "task_id": registered.task_id,
+                    "kind": registered.kind,
+                    "state": registered.state,
+                    "timeout_ms": args.timeout_ms,
+                    "command": args.command,
+                    "spawned": true,
+                }),
+                Some(card),
+            )
+            })
         })
     }
 }
-impl CoreToolRuntime for MonitorHandler {}
+impl CoreToolRuntime for MonitorHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+}
+impl VelluxDeclaredTool for MonitorHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
+}
 
 #[derive(Deserialize)]
 struct CronCreateArgs {
@@ -1578,24 +2310,30 @@ impl ToolExecutor<ToolInvocation> for CronCreateHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            if invocation.session.shutting_down.is_cancelled() {
-                return Err(FunctionCallError::RespondToModel(
-                    "cannot create cron job while session is shutting down".to_string(),
-                ));
-            }
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let turn = invocation.step_context.turn.clone();
-            let args: CronCreateArgs = extract_args(invocation.payload, "CronCreate")?;
-            let wt_root = vellux_memory::resolve_project_memory_root(
-                &state.effective_cwd(turn.config.cwd.as_path()),
-            );
-            let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &wt_root);
-            let store = CronStore::new(&wt_root, &runtime_dir);
-            let job_id = format!("cron-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-            let offset_secs = Local::now().offset().local_minus_utc();
-            let job = store
-                .create_job(CronJob {
+        run_audited_tool(invocation, "CronCreate", |invocation| {
+            Box::pin(async move {
+                if invocation.session.shutting_down.is_cancelled() {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "cannot create cron job while session is shutting down".to_string(),
+                        ),
+                        None,
+                    );
+                }
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let turn = invocation.step_context.turn.clone();
+                let args: CronCreateArgs = match extract_args(invocation.payload, "CronCreate") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let wt_root = vellux_memory::resolve_project_memory_root(
+                    &state.effective_cwd(turn.config.cwd.as_path()),
+                );
+                let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &wt_root);
+                let store = CronStore::new(&wt_root, &runtime_dir);
+                let job_id = format!("cron-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+                let offset_secs = Local::now().offset().local_minus_utc();
+                let job = match store.create_job(CronJob {
                     job_id,
                     expression: args.expression,
                     prompt: args.prompt,
@@ -1609,22 +2347,42 @@ impl ToolExecutor<ToolInvocation> for CronCreateHandler {
                     last_claimed_minute: None,
                     consecutive_failures: 0,
                     owner_session_id: Some(invocation.session.thread_id.to_string()),
-                })
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            if !args.durable
-                && let Ok(mut dirs) = state.created_session_cron_dirs.lock()
-            {
-                dirs.insert((wt_root, runtime_dir));
-            }
-            ensure_cron_scheduler_running(&state, &invocation.session);
-            Ok(JsonToolOutput::ok(&json!(job)))
+                }) {
+                    Ok(job) => job,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            None,
+                        );
+                    }
+                };
+                if !args.durable
+                    && let Ok(mut dirs) = state.created_session_cron_dirs.lock()
+                {
+                    dirs.insert((wt_root, runtime_dir));
+                }
+                ensure_cron_scheduler_running(&state, &invocation.session);
+                let scope = if job.durable { "durable" } else { "session" };
+                let card = tool_card(
+                    format!("Cron · created {} ({}, {scope})", job.job_id, job.expression),
+                    &job.prompt,
+                );
+                VelluxToolOutcome::ok(&json!(job), Some(card))
+            })
         })
     }
 }
 impl CoreToolRuntime for CronCreateHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for CronCreateHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 impl ToolExecutor<ToolInvocation> for CronListHandler {
@@ -1688,30 +2446,52 @@ impl ToolExecutor<ToolInvocation> for CronDeleteHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let turn = invocation.step_context.turn.clone();
-            let args: CronDeleteArgs = extract_args(invocation.payload, "CronDelete")?;
-            let wt_root = vellux_memory::resolve_project_memory_root(
-                &state.effective_cwd(turn.config.cwd.as_path()),
-            );
-            let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &wt_root);
-            let store = CronStore::new(&wt_root, runtime_dir);
-            let session_id = invocation.session.thread_id.to_string();
-            let deleted = store
-                .delete_job_for_session(&args.job_id, Some(&session_id))
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            Ok(JsonToolOutput::ok(&json!({
-                "job_id": args.job_id,
-                "deleted": deleted,
-            })))
+        run_audited_tool(invocation, "CronDelete", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let turn = invocation.step_context.turn.clone();
+                let args: CronDeleteArgs = match extract_args(invocation.payload, "CronDelete") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let wt_root = vellux_memory::resolve_project_memory_root(
+                    &state.effective_cwd(turn.config.cwd.as_path()),
+                );
+                let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &wt_root);
+                let store = CronStore::new(&wt_root, runtime_dir);
+                let session_id = invocation.session.thread_id.to_string();
+                let deleted = match store.delete_job_for_session(&args.job_id, Some(&session_id)) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            None,
+                        );
+                    }
+                };
+                let card = deleted.then(|| tool_card(format!("Cron · deleted {}", args.job_id), ""));
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "job_id": args.job_id,
+                        "deleted": deleted,
+                    }),
+                    card,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for CronDeleteHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for CronDeleteHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 #[derive(Deserialize)]
@@ -1746,141 +2526,264 @@ impl ToolExecutor<ToolInvocation> for EnterWorktreeHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let cwd = invocation.step_context.turn.config.cwd.to_path_buf();
-            let args: EnterWorktreeArgs = extract_args(invocation.payload, "EnterWorktree")?;
-            let git_root = {
-                let out = TokioCommand::new("git")
-                    .args(["rev-parse", "--show-toplevel"])
-                    .current_dir(&cwd)
-                    .output()
-                    .await
-                    .map_err(|e| {
-                        FunctionCallError::RespondToModel(format!(
-                            "failed to invoke git rev-parse --show-toplevel: {e}"
-                        ))
-                    })?;
-                if !out.status.success() {
-                    return Err(FunctionCallError::RespondToModel(
-                        "EnterWorktree requires the current workspace to be inside a git repository"
-                            .to_string(),
-                    ));
+        run_audited_tool(invocation, "EnterWorktree", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let cwd = invocation.step_context.turn.config.cwd.to_path_buf();
+                let args: EnterWorktreeArgs =
+                    match extract_args(invocation.payload, "EnterWorktree") {
+                        Ok(args) => args,
+                        Err(err) => return VelluxToolOutcome::err(err, None),
+                    };
+                let git_root = {
+                    let out = match TokioCommand::new("git")
+                        .args(["rev-parse", "--show-toplevel"])
+                        .current_dir(&cwd)
+                        .output()
+                        .await
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(format!(
+                                    "failed to invoke git rev-parse --show-toplevel: {e}"
+                                )),
+                                None,
+                            );
+                        }
+                    };
+                    if !out.status.success() {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(
+                                "EnterWorktree requires the current workspace to be inside a git repository"
+                                    .to_string(),
+                            ),
+                            None,
+                        );
+                    }
+                    PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
+                };
+
+                let target_path = resolve_path(&cwd, &args.path);
+                let norm_git_root = vellux_core::normalize_path_for_hash(
+                    &dunce::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone()),
+                );
+                let norm_target = vellux_core::normalize_path_for_hash(
+                    &dunce::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone()),
+                );
+                if norm_target == norm_git_root {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "EnterWorktree target path must be distinct from the current repository root"
+                                .to_string(),
+                        ),
+                        None,
+                    );
                 }
-                PathBuf::from(String::from_utf8_lossy(&out.stdout).trim())
-            };
 
-            let target_path = resolve_path(&cwd, &args.path);
-            let norm_git_root = vellux_core::normalize_path_for_hash(
-                &dunce::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone()),
-            );
-            let norm_target = vellux_core::normalize_path_for_hash(
-                &dunce::canonicalize(&target_path).unwrap_or_else(|_| target_path.clone()),
-            );
-            if norm_target == norm_git_root {
-                return Err(FunctionCallError::RespondToModel(
-                    "EnterWorktree target path must be distinct from the current repository root"
-                        .to_string(),
-                ));
-            }
+                let base_ref = args.base_commit_oid.unwrap_or_else(|| "HEAD".to_string());
+                let resolved_base = {
+                    let out = TokioCommand::new("git")
+                        .args(["rev-parse", "--verify", &format!("{base_ref}^{{commit}}")])
+                        .current_dir(&git_root)
+                        .output()
+                        .await
+                        .ok();
+                    match out
+                        .filter(|o| o.status.success())
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                    {
+                        Some(oid) => oid,
+                        None => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(format!(
+                                    "failed to resolve base commit ref `{base_ref}` to a commit OID"
+                                )),
+                                None,
+                            );
+                        }
+                    }
+                };
 
-            let resolved_base = if let Some(oid) = args.base_commit_oid {
-                oid
-            } else {
-                let out = TokioCommand::new("git")
-                    .args(["rev-parse", "HEAD"])
-                    .current_dir(&git_root)
-                    .output()
-                    .await
-                    .ok();
-                out.filter(|o| o.status.success())
-                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| "HEAD".to_string())
-            };
+                let canon_git_root =
+                    dunce::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone());
+                if codex_git_utils::repository_identity(&canon_git_root).is_none() {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "EnterWorktree requires a standard git repository with a verifiable primary `.git` directory"
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                }
 
-            let canon_git_root = dunce::canonicalize(&git_root).unwrap_or_else(|_| git_root.clone());
-            if codex_git_utils::repository_identity(&canon_git_root).is_none() {
-                return Err(FunctionCallError::RespondToModel(
-                    "EnterWorktree requires a standard git repository with a verifiable primary `.git` directory"
-                        .to_string(),
-                ));
-            }
+                if invocation.cancellation_token.is_cancelled() {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "EnterWorktree cancelled before creating or entering worktree."
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                }
 
-            let mut git_created = false;
-            if !target_path.exists() {
-                let mut git = TokioCommand::new("git");
-                git.current_dir(&git_root).arg("worktree").arg("add");
-                if let Some(ref branch_name) = args.branch {
-                    git.args(["-b", branch_name]);
+                let mut git_created = false;
+                let existed_before = target_path.exists();
+                if !existed_before {
+                    let mut git = TokioCommand::new("git");
+                    git.current_dir(&git_root).arg("worktree").arg("add");
+                    if let Some(ref branch_name) = args.branch {
+                        git.args(["-b", branch_name]);
+                    } else {
+                        git.arg("--detach");
+                    }
+                    git.arg(&target_path).arg(&resolved_base);
+                    let output = match git.output().await {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(format!(
+                                    "failed to invoke git worktree add: {e}"
+                                )),
+                                None,
+                            );
+                        }
+                    };
+                    if !output.status.success() {
+                        let stderr = String::from_utf8_lossy(&output.stderr);
+                        let err_msg = format!("git worktree add failed: {}", stderr.trim());
+                        let partial = verify_linked_worktree_identity(&git_root, &target_path)
+                            .ok()
+                            .map(|created_path| {
+                                tool_card(
+                                    format!(
+                                        "Worktree · created {} (git worktree add failed, not entered)",
+                                        created_path.display()
+                                    ),
+                                    &err_msg,
+                                )
+                            });
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(err_msg),
+                            partial,
+                        );
+                    }
+                    git_created = true;
+                }
+                let partial_created_card = |err_msg: &str| {
+                    git_created.then(|| {
+                        tool_card(
+                            format!("Worktree · created {} (enter failed)", target_path.display()),
+                            err_msg,
+                        )
+                    })
+                };
+                let target_path = match verify_linked_worktree_identity(&git_root, &target_path) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.clone()),
+                            partial_created_card(&e),
+                        );
+                    }
+                };
+                if invocation.cancellation_token.is_cancelled() {
+                    let msg = "EnterWorktree cancelled before entering worktree.".to_string();
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(msg.clone()),
+                        partial_created_card(&msg),
+                    );
+                }
+
+                {
+                    let mut scope = match state.worktree_scope.lock() {
+                        Ok(s) => s,
+                        Err(_) => {
+                            let msg = "worktree scope lock poisoned".to_string();
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(msg.clone()),
+                                partial_created_card(&msg),
+                            );
+                        }
+                    };
+                    if let Err(e) = scope.enter(&cwd, target_path.clone(), resolved_base.clone()) {
+                        let msg = e.to_string();
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(msg.clone()),
+                            partial_created_card(&msg),
+                        );
+                    }
+                }
+                if let Ok(mut active) = state.active_worktree_cwd.lock() {
+                    *active = Some(target_path.clone());
+                }
+                maybe_resume_durable_cron(
+                    &invocation.session,
+                    &invocation.step_context.turn.config,
+                );
+
+                let action = if git_created {
+                    "created & entered"
                 } else {
-                    git.arg("--detach");
-                }
-                git.arg(&target_path).arg(&resolved_base);
-                let output = git.output().await.map_err(|e| {
-                    FunctionCallError::RespondToModel(format!("failed to invoke git worktree add: {e}"))
-                })?;
-                if !output.status.success() {
-                    let stderr = String::from_utf8_lossy(&output.stderr);
-                    return Err(FunctionCallError::RespondToModel(format!(
-                        "git worktree add failed: {}",
-                        stderr.trim()
-                    )));
-                }
-                git_created = true;
-            }
-            let target_path = verify_linked_worktree_identity(&git_root, &target_path)
-                .map_err(FunctionCallError::RespondToModel)?;
+                    "entered"
+                };
+                let card = tool_card(format!("Worktree · {action} {}", target_path.display()), "");
+                emit_vellux_card_turn_item(
+                    &invocation.session,
+                    &invocation.step_context.turn,
+                    card,
+                    /*is_steer*/ false,
+                )
+                .await;
 
-            {
-                let mut scope = state.worktree_scope.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("worktree scope lock poisoned".to_string())
-                })?;
-                scope
-                    .enter(&cwd, target_path.clone(), resolved_base.clone())
-                    .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            }
-            if let Ok(mut active) = state.active_worktree_cwd.lock() {
-                *active = Some(target_path.clone());
-            }
-            maybe_resume_durable_cron(&invocation.session, &invocation.step_context.turn.config);
+                let codex_home = invocation.step_context.turn.config.codex_home.as_path();
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    codex_home,
+                    &target_path,
+                    VelluxHookEvent::WorktreeCreate,
+                    "EnterWorktree",
+                    &args.path,
+                    json!({ "worktree_path": target_path, "base_commit_oid": resolved_base }),
+                )
+                .await;
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    codex_home,
+                    &target_path,
+                    VelluxHookEvent::CwdChanged,
+                    "EnterWorktree",
+                    &args.path,
+                    json!({ "old_cwd": cwd, "new_cwd": target_path }),
+                )
+                .await;
 
-            let codex_home = invocation.step_context.turn.config.codex_home.as_path();
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                codex_home,
-                &target_path,
-                VelluxHookEvent::WorktreeCreate,
-                "EnterWorktree",
-                &args.path,
-                json!({ "worktree_path": target_path, "base_commit_oid": resolved_base }),
-            )
-            .await;
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                codex_home,
-                &target_path,
-                VelluxHookEvent::CwdChanged,
-                "EnterWorktree",
-                &args.path,
-                json!({ "old_cwd": cwd, "new_cwd": target_path }),
-            )
-            .await;
-
-            Ok(JsonToolOutput::ok(&json!({
-                "entered": target_path,
-                "return_root": cwd,
-                "base_commit_oid": resolved_base,
-                "git_worktree_created": git_created,
-                "memory_boundary_marked": true,
-            })))
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "entered": target_path,
+                        "return_root": cwd,
+                        "base_commit_oid": resolved_base,
+                        "git_worktree_created": git_created,
+                        "memory_boundary_marked": true,
+                    }),
+                    None,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for EnterWorktreeHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for EnterWorktreeHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 #[derive(Deserialize, Default)]
@@ -1911,107 +2814,231 @@ impl ToolExecutor<ToolInvocation> for ExitWorktreeHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let args: ExitWorktreeArgs = extract_args(invocation.payload, "ExitWorktree").unwrap_or_default();
-            let plan = {
-                let mut scope = state.worktree_scope.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("worktree scope lock poisoned".to_string())
-                })?;
-                scope
-                    .exit()
-                    .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?
-            };
-            if let Ok(mut active) = state.active_worktree_cwd.lock() {
-                *active = None;
-            }
-            maybe_resume_durable_cron(&invocation.session, &invocation.step_context.turn.config);
+        run_audited_tool(invocation, "ExitWorktree", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let args: ExitWorktreeArgs =
+                    extract_args(invocation.payload, "ExitWorktree").unwrap_or_default();
+                let plan = {
+                    let mut scope = match state.worktree_scope.lock() {
+                        Ok(s) => s,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "worktree scope lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    match scope.exit() {
+                        Ok(p) => p,
+                        Err(e) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(e.to_string()),
+                                None,
+                            );
+                        }
+                    }
+                };
+                if let Ok(mut active) = state.active_worktree_cwd.lock() {
+                    *active = None;
+                }
+                maybe_resume_durable_cron(
+                    &invocation.session,
+                    &invocation.step_context.turn.config,
+                );
 
-            let mut removed = false;
-            let mut retained_reason: Option<String> = None;
-            if args.cleanup_if_clean && plan.exited_worktree.exists() {
-                let status_out = TokioCommand::new("git")
-                    .args(["status", "--porcelain"])
-                    .current_dir(&plan.exited_worktree)
-                    .output()
-                    .await
-                    .ok();
-                let is_clean = status_out
-                    .as_ref()
-                    .is_some_and(|o| o.status.success() && o.stdout.is_empty());
+                let mut removed = false;
+                let mut retained_reason: Option<String> = None;
+                if args.cleanup_if_clean && plan.exited_worktree.exists() {
+                    if invocation.cancellation_token.is_cancelled() {
+                        retained_reason = Some("cancelled before cleanup".to_string());
+                    } else {
+                        let status_res = tokio::select! {
+                            biased;
+                            _ = invocation.cancellation_token.cancelled() => None,
+                            out = TokioCommand::new("git")
+                                .args(["status", "--porcelain"])
+                                .current_dir(&plan.exited_worktree)
+                                .output() => Some(out.ok()),
+                        };
+                        let Some(status_out) = status_res else {
+                            retained_reason = Some("cancelled before cleanup".to_string());
+                            let card = tool_card(
+                                format!(
+                                    "Worktree · exited {} (cancelled before cleanup)",
+                                    plan.exited_worktree.display()
+                                ),
+                                format!("returned to {}", plan.return_root.display()),
+                            );
+                            emit_vellux_card_turn_item(
+                                &invocation.session,
+                                &invocation.step_context.turn,
+                                card,
+                                /*is_steer*/ false,
+                            )
+                            .await;
+                            return VelluxToolOutcome::ok(
+                                &json!({
+                                    "return_root": plan.return_root,
+                                    "exited_worktree": plan.exited_worktree,
+                                    "base_commit_oid": plan.base_commit_oid,
+                                    "return_root_exists": plan.return_root_exists,
+                                    "removed": false,
+                                    "retained_reason": retained_reason,
+                                }),
+                                None,
+                            );
+                        };
+                        let is_clean = status_out
+                            .as_ref()
+                            .is_some_and(|o| o.status.success() && o.stdout.is_empty());
 
-                let commits_out = TokioCommand::new("git")
-                    .args([
-                        "rev-list",
-                        "--count",
-                        &format!("{}..HEAD", plan.base_commit_oid),
-                    ])
-                    .current_dir(&plan.exited_worktree)
-                    .output()
-                    .await
-                    .ok();
-                let has_new_commits = commits_out
-                    .as_ref()
-                    .filter(|o| o.status.success())
-                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok())
-                    .is_some_and(|n| n > 0);
+                        let commits_res = tokio::select! {
+                            biased;
+                            _ = invocation.cancellation_token.cancelled() => None,
+                            out = TokioCommand::new("git")
+                                .args([
+                                    "rev-list",
+                                    "--count",
+                                    &format!("{}..HEAD", plan.base_commit_oid),
+                                ])
+                                .current_dir(&plan.exited_worktree)
+                                .output() => Some(out.ok()),
+                        };
+                        let Some(commits_out) = commits_res else {
+                            retained_reason = Some("cancelled before cleanup".to_string());
+                            let card = tool_card(
+                                format!(
+                                    "Worktree · exited {} (cancelled before cleanup)",
+                                    plan.exited_worktree.display()
+                                ),
+                                format!("returned to {}", plan.return_root.display()),
+                            );
+                            emit_vellux_card_turn_item(
+                                &invocation.session,
+                                &invocation.step_context.turn,
+                                card,
+                                /*is_steer*/ false,
+                            )
+                            .await;
+                            return VelluxToolOutcome::ok(
+                                &json!({
+                                    "return_root": plan.return_root,
+                                    "exited_worktree": plan.exited_worktree,
+                                    "base_commit_oid": plan.base_commit_oid,
+                                    "return_root_exists": plan.return_root_exists,
+                                    "removed": false,
+                                    "retained_reason": retained_reason,
+                                }),
+                                None,
+                            );
+                        };
+                        let new_commit_count = commits_out
+                            .as_ref()
+                            .filter(|o| o.status.success())
+                            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u64>().ok());
 
-                if !is_clean {
-                    retained_reason = Some("worktree has uncommitted changes".to_string());
-                } else if has_new_commits {
-                    retained_reason = Some("worktree has new commits beyond base_commit_oid".to_string());
-                } else if plan.return_root_exists {
-                    let rm = TokioCommand::new("git")
-                        .args(["worktree", "remove"])
-                        .arg(&plan.exited_worktree)
-                        .current_dir(&plan.return_root)
-                        .output()
-                        .await
-                        .ok();
-                    removed = rm.is_some_and(|o| o.status.success());
-                    if !removed {
-                        retained_reason = Some("git worktree remove returned non-zero status".to_string());
+                        if invocation.cancellation_token.is_cancelled() {
+                            retained_reason = Some("cancelled before cleanup".to_string());
+                        } else if !is_clean {
+                            retained_reason = Some("worktree has uncommitted changes".to_string());
+                        } else if new_commit_count.is_none() {
+                            retained_reason = Some(
+                                "unable to verify commit history beyond base_commit_oid"
+                                    .to_string(),
+                            );
+                        } else if new_commit_count.is_some_and(|n| n > 0) {
+                            retained_reason =
+                                Some("worktree has new commits beyond base_commit_oid".to_string());
+                        } else if plan.return_root_exists {
+                            let rm = TokioCommand::new("git")
+                                .args(["worktree", "remove"])
+                                .arg(&plan.exited_worktree)
+                                .current_dir(&plan.return_root)
+                                .output()
+                                .await
+                                .ok();
+                            removed = rm.is_some_and(|o| o.status.success());
+                            if !removed {
+                                retained_reason =
+                                    Some("git worktree remove returned non-zero status".to_string());
+                            }
+                        }
                     }
                 }
-            }
 
-            let codex_home = invocation.step_context.turn.config.codex_home.as_path();
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                codex_home,
-                &plan.return_root,
-                VelluxHookEvent::WorktreeRemove,
-                "ExitWorktree",
-                &plan.exited_worktree.to_string_lossy(),
-                json!({ "exited_worktree": plan.exited_worktree, "removed": removed }),
-            )
-            .await;
-            let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
-                &invocation.session,
-                codex_home,
-                &plan.return_root,
-                VelluxHookEvent::CwdChanged,
-                "ExitWorktree",
-                &plan.return_root.to_string_lossy(),
-                json!({ "old_cwd": plan.exited_worktree, "new_cwd": plan.return_root }),
-            )
-            .await;
+                let disposition = if removed {
+                    "removed"
+                } else if let Some(reason) = retained_reason.as_deref() {
+                    reason
+                } else {
+                    "retained"
+                };
+                let card = tool_card(
+                    format!(
+                        "Worktree · exited {} ({disposition})",
+                        plan.exited_worktree.display()
+                    ),
+                    format!("returned to {}", plan.return_root.display()),
+                );
+                emit_vellux_card_turn_item(
+                    &invocation.session,
+                    &invocation.step_context.turn,
+                    card,
+                    /*is_steer*/ false,
+                )
+                .await;
 
-            Ok(JsonToolOutput::ok(&json!({
-                "return_root": plan.return_root,
-                "exited_worktree": plan.exited_worktree,
-                "base_commit_oid": plan.base_commit_oid,
-                "return_root_exists": plan.return_root_exists,
-                "removed": removed,
-                "retained_reason": retained_reason,
-            })))
+                let codex_home = invocation.step_context.turn.config.codex_home.as_path();
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    codex_home,
+                    &plan.return_root,
+                    VelluxHookEvent::WorktreeRemove,
+                    "ExitWorktree",
+                    &plan.exited_worktree.to_string_lossy(),
+                    json!({ "exited_worktree": plan.exited_worktree, "removed": removed }),
+                )
+                .await;
+                let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
+                    &invocation.session,
+                    codex_home,
+                    &plan.return_root,
+                    VelluxHookEvent::CwdChanged,
+                    "ExitWorktree",
+                    &plan.return_root.to_string_lossy(),
+                    json!({ "old_cwd": plan.exited_worktree, "new_cwd": plan.return_root }),
+                )
+                .await;
+
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "return_root": plan.return_root,
+                        "exited_worktree": plan.exited_worktree,
+                        "base_commit_oid": plan.base_commit_oid,
+                        "return_root_exists": plan.return_root_exists,
+                        "removed": removed,
+                        "retained_reason": retained_reason,
+                    }),
+                    None,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for ExitWorktreeHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for ExitWorktreeHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 // ============================================================================
@@ -2114,6 +3141,14 @@ async fn spawn_workflow_items(
 ) -> Vec<JsonValue> {
     let mut spawned_results = Vec::new();
     for item in items {
+        if invocation.cancellation_token.is_cancelled() {
+            spawned_results.push(json!({
+                "item_id": item.item_id,
+                "spawned": false,
+                "error": "cancelled before subagent spawn",
+            }));
+            continue;
+        }
         let prompt = format!("[Workflow {wf_id} item {}]\n{}", item.item_id, item.prompt);
         let req = ThreadSpawnRequest {
             task_name: sanitize_agent_task_name(&format!("{wf_id}_{}", item.item_id)),
@@ -2124,15 +3159,25 @@ async fn spawn_workflow_items(
             reasoning_effort: None,
             service_tier: None,
         };
-        match crate::thread_spawn::spawn(
-            &invocation.session,
-            &invocation.step_context,
-            &invocation.call_id,
-            req,
-            None,
-        )
-        .await
-        {
+        let spawn_res = tokio::select! {
+            biased;
+            _ = invocation.cancellation_token.cancelled() => {
+                spawned_results.push(json!({
+                    "item_id": item.item_id,
+                    "spawned": false,
+                    "error": "cancelled during subagent spawn",
+                }));
+                continue;
+            }
+            res = crate::thread_spawn::spawn(
+                &invocation.session,
+                &invocation.step_context,
+                &invocation.call_id,
+                req,
+                None,
+            ) => res,
+        };
+        match spawn_res {
             Ok(spawned) => {
                 let tid = spawned.agent.thread_id;
                 if let Ok(mut map) = state.workflow_children.lock() {
@@ -2215,202 +3260,430 @@ impl ToolExecutor<ToolInvocation> for WorkflowHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let vellux_cfg = invocation.step_context.turn.config.vellux.clone();
-            let args: WorkflowArgs = extract_args(invocation.payload.clone(), "Workflow")?;
+        run_audited_tool(invocation, "Workflow", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let vellux_cfg = invocation.step_context.turn.config.vellux.clone();
+                let args: WorkflowArgs = match extract_args(invocation.payload.clone(), "Workflow")
+                {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
 
-            match args.action.as_str() {
-                "start" => {
-                    if args
-                        .stages
+                let spawn_summary = |spawned: &[JsonValue]| -> String {
+                    if spawned.is_empty() {
+                        return String::new();
+                    }
+                    let ok_count = spawned
                         .iter()
-                        .flatten()
-                        .any(|item| item.isolated_worktree.is_some())
-                    {
-                        return Err(FunctionCallError::RespondToModel(
-                            "Workflow item `isolated_worktree` is not supported in Vellux v1.0.0; use `EnterWorktree` for single-level git worktree isolation".to_string(),
-                        ));
+                        .filter(|v| v.get("error").is_none())
+                        .count();
+                    let err_count = spawned.len().saturating_sub(ok_count);
+                    if err_count > 0 {
+                        format!("spawned {ok_count}, failed {err_count}")
+                    } else {
+                        format!("spawned {ok_count} subagent(s)")
                     }
-                    let wf_id = args
-                        .workflow_id
-                        .unwrap_or_else(|| format!("wf-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-                    let stages: Vec<Vec<(String, String, Option<PathBuf>)>> = args
-                        .stages
-                        .into_iter()
-                        .map(|stage| {
-                            stage
-                                .into_iter()
-                                .map(|item| (item.item_id, item.prompt, None))
-                                .collect()
-                        })
-                        .collect();
-                    let (summary, dispatch) = {
-                        let mut workflows = state.workflows.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("workflows lock poisoned".to_string())
-                        })?;
-                        let mut wf = WorkflowOrchestrator::start(
-                            wf_id.clone(),
-                            vellux_cfg.enable_code_mode,
-                            vellux_cfg.tasks_mode,
-                            stages,
-                        )
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                        let dispatch = wf.next_stage_dispatch();
-                        let summary = wf.summary();
-                        workflows.insert(wf_id.clone(), wf);
-                        (summary, dispatch)
-                    };
-                    let spawned_agents = if args.spawn_subagents {
-                        spawn_workflow_items(&state, &invocation, &wf_id, &dispatch).await
-                    } else {
-                        Vec::new()
-                    };
-                    let summary =
-                        reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
-                            .unwrap_or(summary);
-                    Ok(JsonToolOutput::ok(&json!({
-                        "summary": summary,
-                        "dispatch": dispatch,
-                        "spawned_agents": spawned_agents,
-                    })))
-                }
-                "next_stage" => {
-                    let wf_id = args.workflow_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("workflow_id is required".to_string())
-                    })?;
-                    let (summary, dispatch) = {
-                        let mut workflows = state.workflows.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("workflows lock poisoned".to_string())
-                        })?;
-                        let wf = workflows.get_mut(&wf_id).ok_or_else(|| {
-                            FunctionCallError::RespondToModel(format!("workflow `{wf_id}` not found"))
-                        })?;
-                        let dispatch = wf.next_stage_dispatch();
-                        (wf.summary(), dispatch)
-                    };
-                    let spawned_agents = if args.spawn_subagents {
-                        spawn_workflow_items(&state, &invocation, &wf_id, &dispatch).await
-                    } else {
-                        Vec::new()
-                    };
-                    let summary =
-                        reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
-                            .unwrap_or(summary);
-                    Ok(JsonToolOutput::ok(&json!({
-                        "summary": summary,
-                        "dispatch": dispatch,
-                        "spawned_agents": spawned_agents,
-                    })))
-                }
-                "settle" => {
-                    let wf_id = args.workflow_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("workflow_id is required".to_string())
-                    })?;
-                    let item_id = args.item_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("item_id is required for settle".to_string())
-                    })?;
-                    let item_state = args.item_state.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("item_state is required for settle".to_string())
-                    })?;
-                    let (summary, next_dispatch) = {
-                        let mut workflows = state.workflows.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("workflows lock poisoned".to_string())
-                        })?;
-                        let wf = workflows.get_mut(&wf_id).ok_or_else(|| {
-                            FunctionCallError::RespondToModel(format!("workflow `{wf_id}` not found"))
-                        })?;
-                        wf.record_item_settled(
-                            &item_id,
-                            item_state,
-                            args.summary,
-                            args.retained_branch_or_path,
-                        )
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                        let next_dispatch = wf.next_stage_dispatch();
-                        (wf.summary(), next_dispatch)
-                    };
-                    let spawned_agents = if args.spawn_subagents && !next_dispatch.is_empty() {
-                        spawn_workflow_items(&state, &invocation, &wf_id, &next_dispatch).await
-                    } else {
-                        Vec::new()
-                    };
-                    let summary =
-                        reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
-                            .unwrap_or(summary);
-                    Ok(JsonToolOutput::ok(&json!({
-                        "summary": summary,
-                        "next_dispatch": next_dispatch,
-                        "spawned_agents": spawned_agents,
-                    })))
-                }
-                "cancel" => {
-                    let wf_id = args.workflow_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("workflow_id is required".to_string())
-                    })?;
-                    let (summary, inflight_to_converge) = {
-                        let mut workflows = state.workflows.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("workflows lock poisoned".to_string())
-                        })?;
-                        let wf = workflows.get_mut(&wf_id).ok_or_else(|| {
-                            FunctionCallError::RespondToModel(format!("workflow `{wf_id}` not found"))
-                        })?;
-                        let inflight = wf
-                            .request_cancel()
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                        (wf.summary(), inflight)
-                    };
-                    let child_threads: Vec<(String, ThreadId)> = state
-                        .workflow_children
-                        .lock()
-                        .ok()
-                        .and_then(|map| map.get(&wf_id).cloned())
-                        .unwrap_or_default();
-                    let mut signalled_threads = Vec::new();
-                    for (item_id, tid) in child_threads {
-                        if inflight_to_converge.contains(&item_id) {
-                            let _ = invocation
-                                .session
-                                .services
-                                .agent_control
-                                .interrupt(
-                                    invocation.session.thread_id,
-                                    crate::agent::api::AgentTarget::Reference(tid.to_string()),
-                                    invocation.step_context.turn.multi_agent_version,
-                                )
-                                .await;
-                            signalled_threads.push(tid.to_string());
+                };
+
+                match args.action.as_str() {
+                    "start" => {
+                        if args
+                            .stages
+                            .iter()
+                            .flatten()
+                            .any(|item| item.isolated_worktree.is_some())
+                        {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "Workflow item `isolated_worktree` is not supported in this Vellux build; use `EnterWorktree` for single-level git worktree isolation".to_string(),
+                                ),
+                                None,
+                            );
                         }
+                        let wf_id = args
+                            .workflow_id
+                            .unwrap_or_else(|| format!("wf-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+                        let stages: Vec<Vec<(String, String, Option<PathBuf>)>> = args
+                            .stages
+                            .into_iter()
+                            .map(|stage| {
+                                stage
+                                    .into_iter()
+                                    .map(|item| (item.item_id, item.prompt, None))
+                                    .collect()
+                            })
+                            .collect();
+                        let (summary, dispatch) = {
+                            let mut workflows = match state.workflows.lock() {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "workflows lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let mut wf = match WorkflowOrchestrator::start(
+                                wf_id.clone(),
+                                vellux_cfg.enable_code_mode,
+                                vellux_cfg.tasks_mode,
+                                stages,
+                            ) {
+                                Ok(w) => w,
+                                Err(e) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(e.to_string()),
+                                        None,
+                                    );
+                                }
+                            };
+                            let dispatch = wf.next_stage_dispatch();
+                            let summary = wf.summary();
+                            workflows.insert(wf_id.clone(), wf);
+                            (summary, dispatch)
+                        };
+                        let spawned_agents = if args.spawn_subagents {
+                            spawn_workflow_items(&state, &invocation, &wf_id, &dispatch).await
+                        } else {
+                            Vec::new()
+                        };
+                        let summary =
+                            reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
+                                .unwrap_or(summary);
+                        let card = tool_card(
+                            format!("Workflow · started {wf_id}"),
+                            spawn_summary(&spawned_agents),
+                        );
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "summary": summary,
+                                "dispatch": dispatch,
+                                "spawned_agents": spawned_agents,
+                            }),
+                            Some(card),
+                        )
                     }
-                    Ok(JsonToolOutput::ok(&json!({
-                        "summary": summary,
-                        "inflight_to_converge": inflight_to_converge,
-                        "signalled_threads": signalled_threads,
-                    })))
+                    "next_stage" => {
+                        let Some(wf_id) = args.workflow_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "workflow_id is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let (summary, dispatch) = {
+                            let mut workflows = match state.workflows.lock() {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "workflows lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let Some(wf) = workflows.get_mut(&wf_id) else {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(format!(
+                                        "workflow `{wf_id}` not found"
+                                    )),
+                                    None,
+                                );
+                            };
+                            let dispatch = wf.next_stage_dispatch();
+                            (wf.summary(), dispatch)
+                        };
+                        let spawned_agents = if args.spawn_subagents {
+                            spawn_workflow_items(&state, &invocation, &wf_id, &dispatch).await
+                        } else {
+                            Vec::new()
+                        };
+                        let summary =
+                            reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
+                                .unwrap_or(summary);
+                        let card = (!dispatch.is_empty()).then(|| {
+                            tool_card(
+                                format!(
+                                    "Workflow · dispatched {} item(s) in {wf_id}",
+                                    dispatch.len()
+                                ),
+                                spawn_summary(&spawned_agents),
+                            )
+                        });
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "summary": summary,
+                                "dispatch": dispatch,
+                                "spawned_agents": spawned_agents,
+                            }),
+                            card,
+                        )
+                    }
+                    "settle" => {
+                        let Some(wf_id) = args.workflow_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "workflow_id is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let Some(item_id) = args.item_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "item_id is required for settle".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let Some(item_state) = args.item_state else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "item_state is required for settle".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let (summary, next_dispatch) = {
+                            let mut workflows = match state.workflows.lock() {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "workflows lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let Some(wf) = workflows.get_mut(&wf_id) else {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(format!(
+                                        "workflow `{wf_id}` not found"
+                                    )),
+                                    None,
+                                );
+                            };
+                            if let Err(e) = wf.record_item_settled(
+                                &item_id,
+                                item_state,
+                                args.summary,
+                                args.retained_branch_or_path,
+                            ) {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(e.to_string()),
+                                    None,
+                                );
+                            }
+                            let next_dispatch = wf.next_stage_dispatch();
+                            (wf.summary(), next_dispatch)
+                        };
+                        let spawned_agents = if args.spawn_subagents && !next_dispatch.is_empty() {
+                            spawn_workflow_items(&state, &invocation, &wf_id, &next_dispatch).await
+                        } else {
+                            Vec::new()
+                        };
+                        let summary =
+                            reconcile_failed_workflow_spawns(&state, &wf_id, &spawned_agents)
+                                .unwrap_or(summary);
+                        let body = if !next_dispatch.is_empty() {
+                            let s = spawn_summary(&spawned_agents);
+                            if s.is_empty() {
+                                format!("advanced next stage ({} item(s))", next_dispatch.len())
+                            } else {
+                                format!("advanced next stage ({s})")
+                            }
+                        } else {
+                            String::new()
+                        };
+                        let card = tool_card(
+                            format!("Workflow · settled {wf_id}/{item_id} ({item_state:?})"),
+                            body,
+                        );
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "summary": summary,
+                                "next_dispatch": next_dispatch,
+                                "spawned_agents": spawned_agents,
+                            }),
+                            Some(card),
+                        )
+                    }
+                    "cancel" => {
+                        let Some(wf_id) = args.workflow_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "workflow_id is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let (summary, inflight_to_converge) = {
+                            let mut workflows = match state.workflows.lock() {
+                                Ok(w) => w,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "workflows lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let Some(wf) = workflows.get_mut(&wf_id) else {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(format!(
+                                        "workflow `{wf_id}` not found"
+                                    )),
+                                    None,
+                                );
+                            };
+                            let inflight = match wf.request_cancel() {
+                                Ok(i) => i,
+                                Err(e) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(e.to_string()),
+                                        None,
+                                    );
+                                }
+                            };
+                            (wf.summary(), inflight)
+                        };
+                        let converging_count = summary
+                            .ordered_results
+                            .iter()
+                            .filter(|item| {
+                                matches!(
+                                    item.state,
+                                    WorkflowItemState::ConvergingCancel | WorkflowItemState::Running
+                                )
+                            })
+                            .count();
+                        let card = match summary.run_state {
+                            vellux_agents::WorkflowRunState::Cancelled => {
+                                Some(tool_card(format!("Workflow · cancelled {wf_id}"), ""))
+                            }
+                            vellux_agents::WorkflowRunState::Cancelling => {
+                                if inflight_to_converge.is_empty() {
+                                    // Idempotent repeat cancel while still converging: no new state transition.
+                                    None
+                                } else {
+                                    Some(tool_card(
+                                        format!("Workflow · cancelling {wf_id}"),
+                                        format!(
+                                            "{converging_count} in-flight item(s) awaiting convergence"
+                                        ),
+                                    ))
+                                }
+                            }
+                            vellux_agents::WorkflowRunState::PartialSucceeded => Some(tool_card(
+                                format!(
+                                    "Workflow · partially succeeded (remaining cancelled) {wf_id}"
+                                ),
+                                "",
+                            )),
+                            other => Some(tool_card(
+                                format!("Workflow · cancel requested for {wf_id} ({other:?})"),
+                                "",
+                            )),
+                        };
+                        if let Some(card) = card {
+                            emit_vellux_card_turn_item(
+                                &invocation.session,
+                                &invocation.step_context.turn,
+                                card,
+                                /*is_steer*/ false,
+                            )
+                            .await;
+                        }
+                        let child_threads: Vec<(String, ThreadId)> = state
+                            .workflow_children
+                            .lock()
+                            .ok()
+                            .and_then(|map| map.get(&wf_id).cloned())
+                            .unwrap_or_default();
+                        let mut signalled_threads = Vec::new();
+                        for (item_id, tid) in child_threads {
+                            if inflight_to_converge.contains(&item_id) {
+                                let _ = invocation
+                                    .session
+                                    .services
+                                    .agent_control
+                                    .interrupt(
+                                        invocation.session.thread_id,
+                                        crate::agent::api::AgentTarget::Reference(tid.to_string()),
+                                        invocation.step_context.turn.multi_agent_version,
+                                    )
+                                    .await;
+                                signalled_threads.push(tid.to_string());
+                            }
+                        }
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "summary": summary,
+                                "inflight_to_converge": inflight_to_converge,
+                                "signalled_threads": signalled_threads,
+                            }),
+                            None,
+                        )
+                    }
+                    "status" => {
+                        let Some(wf_id) = args.workflow_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "workflow_id is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let workflows = match state.workflows.lock() {
+                            Ok(w) => w,
+                            Err(_) => {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(
+                                        "workflows lock poisoned".to_string(),
+                                    ),
+                                    None,
+                                );
+                            }
+                        };
+                        let Some(wf) = workflows.get(&wf_id) else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(format!(
+                                    "workflow `{wf_id}` not found"
+                                )),
+                                None,
+                            );
+                        };
+                        VelluxToolOutcome::ok(&json!(wf.summary()), None)
+                    }
+                    other => VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(format!(
+                            "unsupported Workflow action `{other}`"
+                        )),
+                        None,
+                    ),
                 }
-                "status" => {
-                    let wf_id = args.workflow_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("workflow_id is required".to_string())
-                    })?;
-                    let workflows = state.workflows.lock().map_err(|_| {
-                        FunctionCallError::RespondToModel("workflows lock poisoned".to_string())
-                    })?;
-                    let wf = workflows.get(&wf_id).ok_or_else(|| {
-                        FunctionCallError::RespondToModel(format!("workflow `{wf_id}` not found"))
-                    })?;
-                    Ok(JsonToolOutput::ok(&json!(wf.summary())))
-                }
-                other => Err(FunctionCallError::RespondToModel(format!(
-                    "unsupported Workflow action `{other}`"
-                ))),
-            }
+            })
         })
     }
 }
 impl CoreToolRuntime for WorkflowHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for WorkflowHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 #[derive(Deserialize)]
@@ -2672,63 +3945,125 @@ impl ToolExecutor<ToolInvocation> for RewindApplyHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let args: RewindPreviewArgs = extract_args(invocation.payload, "RewindApply")?;
-            let segments: Vec<_> = {
-                let checkpoints = state.checkpoints.lock().map_err(|_| {
-                    FunctionCallError::RespondToModel("checkpoints lock poisoned".to_string())
-                })?;
-                checkpoints
-                    .segments_for_turn(&args.target_turn_id)
-                    .into_iter()
-                    .cloned()
-                    .collect()
-            };
+        run_audited_tool(invocation, "RewindApply", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let args: RewindPreviewArgs =
+                    match extract_args(invocation.payload, "RewindApply") {
+                        Ok(args) => args,
+                        Err(err) => return VelluxToolOutcome::err(err, None),
+                    };
+                let segments: Vec<_> = {
+                    let checkpoints = match state.checkpoints.lock() {
+                        Ok(c) => c,
+                        Err(_) => {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "checkpoints lock poisoned".to_string(),
+                                ),
+                                None,
+                            );
+                        }
+                    };
+                    checkpoints
+                        .segments_for_turn(&args.target_turn_id)
+                        .into_iter()
+                        .cloned()
+                        .collect()
+                };
 
-            let mut restored = Vec::new();
-            let mut skipped = Vec::new();
-            for seg in segments.into_iter().rev() {
-                let is_memory = seg
-                    .file_path
-                    .components()
-                    .any(|c| c.as_os_str() == ".memory");
-                let is_gov = is_governed_file(&seg.file_path, &seg.worktree_root, &[]);
-                let status = FileCheckpointLog::preview_restore(&seg, is_memory, is_gov);
-                if status != RewindPreviewStatus::SafeToRestore {
-                    skipped.push(json!({
-                        "file_path": seg.file_path,
-                        "reason": format!("{status:?}"),
-                    }));
-                    continue;
-                }
-                if seg.before_exists {
-                    let bytes = seg.before_bytes.as_deref().unwrap_or(&[]);
-                    atomic_write_bytes(&seg.file_path, bytes)
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    if let Ok(mut tracker) = state.read_tracker.lock() {
-                        tracker.update_after_own_write(&seg.worktree_root, &seg.file_path, bytes, 1);
+                let mut restored = Vec::new();
+                let mut skipped = Vec::new();
+                for seg in segments.into_iter().rev() {
+                    let is_memory = seg
+                        .file_path
+                        .components()
+                        .any(|c| c.as_os_str() == ".memory");
+                    let is_gov = is_governed_file(&seg.file_path, &seg.worktree_root, &[]);
+                    let status = FileCheckpointLog::preview_restore(&seg, is_memory, is_gov);
+                    if status != RewindPreviewStatus::SafeToRestore {
+                        skipped.push(json!({
+                            "file_path": seg.file_path,
+                            "reason": format!("{status:?}"),
+                        }));
+                        continue;
                     }
-                } else if seg.file_path.exists() {
-                    std::fs::remove_file(&seg.file_path)
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
+                    let op_res = if seg.before_exists {
+                        let bytes = seg.before_bytes.as_deref().unwrap_or(&[]);
+                        atomic_write_bytes(&seg.file_path, bytes).map(|()| {
+                            if let Ok(mut tracker) = state.read_tracker.lock() {
+                                tracker.update_after_own_write(
+                                    &seg.worktree_root,
+                                    &seg.file_path,
+                                    bytes,
+                                    1,
+                                );
+                            }
+                        })
+                    } else if seg.file_path.exists() {
+                        std::fs::remove_file(&seg.file_path)
+                    } else {
+                        Ok(())
+                    };
+                    if let Err(e) = op_res {
+                        let partial = (!restored.is_empty()).then(|| {
+                            let restored_list = restored
+                                .iter()
+                                .map(|p: &PathBuf| p.display().to_string())
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            tool_card(
+                                format!(
+                                    "Rewind · partially restored {} file(s) (failed on {})",
+                                    restored.len(),
+                                    seg.file_path.display()
+                                ),
+                                format!("{restored_list}\nerror: {e}"),
+                            )
+                        });
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            partial,
+                        );
+                    }
+                    restored.push(seg.file_path);
                 }
-                restored.push(seg.file_path);
-            }
 
-            Ok(JsonToolOutput::ok(&json!({
-                "target_turn_id": args.target_turn_id,
-                "restored_files": restored,
-                "skipped_files": skipped,
-                "tracked_scope_disclosure": "Only Edit/Write/apply_patch file edits are reverted; Shell, Hook, and MCP side-effects remain untouched.",
-            })))
+                let card = (!restored.is_empty()).then(|| {
+                    let restored_list = restored
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    tool_card(
+                        format!("Rewind · restored {} file(s)", restored.len()),
+                        restored_list,
+                    )
+                });
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "target_turn_id": args.target_turn_id,
+                        "restored_files": restored,
+                        "skipped_files": skipped,
+                        "tracked_scope_disclosure": "Only Edit/Write/apply_patch file edits are reverted; Shell, Hook, and MCP side-effects remain untouched.",
+                    }),
+                    card,
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for RewindApplyHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for RewindApplyHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 // ============================================================================
@@ -2845,40 +4180,106 @@ impl ToolExecutor<ToolInvocation> for MemoryWriteHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let turn = invocation.step_context.turn.clone();
-            let project_root = vellux_memory::resolve_project_memory_root(turn.config.cwd.as_path());
-            let args: MemoryWriteArgs = extract_args(invocation.payload, "MemoryWrite")?;
-            let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &project_root).join("memory");
-            let pipeline = MemoryCommitPipeline::new(&project_root, runtime_dir);
-            let basis = detect_git_basis(&project_root);
-            let proposal = MemoryProposal {
-                proposal_id: format!("mem-{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                producer: "tool".to_string(),
-                git_basis: basis.clone(),
-                base_index_hash: None,
-                base_topic_hashes: BTreeMap::new(),
-                ops: vec![MemoryOp::Upsert {
-                    topic_path: args.topic_path,
-                    title: args.title,
-                    content: args.content,
-                }],
-                is_user_explicit: true,
-            };
-            let outcome = pipeline
-                .commit(&proposal, &basis, true)
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            Ok(JsonToolOutput::ok(&json!({
-                "outcome": format!("{outcome:?}"),
-                "git_branch": basis.git_branch,
-            })))
+        run_audited_tool(invocation, "MemoryWrite", |invocation| {
+            Box::pin(async move {
+                let turn = invocation.step_context.turn.clone();
+                let project_root =
+                    vellux_memory::resolve_project_memory_root(turn.config.cwd.as_path());
+                let args: MemoryWriteArgs = match extract_args(invocation.payload, "MemoryWrite") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &project_root)
+                    .join("memory");
+                let pipeline = MemoryCommitPipeline::new(&project_root, runtime_dir);
+                let basis = detect_git_basis(&project_root);
+                let topic_label = args.topic_path.clone();
+                let proposal = MemoryProposal {
+                    proposal_id: format!("mem-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                    producer: "tool".to_string(),
+                    git_basis: basis.clone(),
+                    base_index_hash: None,
+                    base_topic_hashes: BTreeMap::new(),
+                    ops: vec![MemoryOp::Upsert {
+                        topic_path: args.topic_path,
+                        title: args.title,
+                        content: args.content,
+                    }],
+                    is_user_explicit: true,
+                };
+                let outcome = match pipeline.commit(&proposal, &basis, true) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            None,
+                        );
+                    }
+                };
+                match outcome {
+                    vellux_memory::CommitOutcome::Committed { .. } => {
+                        let card = Some(tool_card(format!("Memory · wrote {topic_label}"), ""));
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "outcome": format!("{outcome:?}"),
+                                "git_branch": basis.git_branch,
+                            }),
+                            card,
+                        )
+                    }
+                    vellux_memory::CommitOutcome::PartialCommitted {
+                        summary,
+                        recovery_ref,
+                    } => {
+                        let failed = summary
+                            .failed_topics
+                            .iter()
+                            .map(|(name, err)| format!("{name}: {err}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let done = if summary.applied_topics.is_empty() {
+                            summary.mutated_stages.join(", ")
+                        } else {
+                            summary.applied_topics.join(", ")
+                        };
+                        let partial_card = (!summary.applied_topics.is_empty()
+                            || !summary.mutated_stages.is_empty())
+                        .then(|| {
+                            tool_card(
+                                format!("Memory · partially wrote {topic_label}"),
+                                format!("completed: {done}; failed: {failed}"),
+                            )
+                        });
+                        VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(format!(
+                                "MemoryWrite partially committed (recovery_ref={recovery_ref}, completed=[{done}], failed=[{failed}])"
+                            )),
+                            partial_card,
+                        )
+                    }
+                    vellux_memory::CommitOutcome::Conflicted { .. } => VelluxToolOutcome::ok(
+                        &json!({
+                            "outcome": format!("{outcome:?}"),
+                            "git_branch": basis.git_branch,
+                        }),
+                        None,
+                    ),
+                }
+            })
         })
     }
 }
 impl CoreToolRuntime for MemoryWriteHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for MemoryWriteHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 impl ToolExecutor<ToolInvocation> for MemoryDeleteHandler {
@@ -2903,38 +4304,104 @@ impl ToolExecutor<ToolInvocation> for MemoryDeleteHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let turn = invocation.step_context.turn.clone();
-            let project_root = vellux_memory::resolve_project_memory_root(turn.config.cwd.as_path());
-            let args: MemoryTopicArgs = extract_args(invocation.payload, "MemoryDelete")?;
-            let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &project_root).join("memory");
-            let pipeline = MemoryCommitPipeline::new(&project_root, runtime_dir);
-            let basis = detect_git_basis(&project_root);
-            let proposal = MemoryProposal {
-                proposal_id: format!("mem-{}", &uuid::Uuid::new_v4().to_string()[..8]),
-                producer: "tool".to_string(),
-                git_basis: basis.clone(),
-                base_index_hash: None,
-                base_topic_hashes: BTreeMap::new(),
-                ops: vec![MemoryOp::Delete {
-                    topic_path: args.topic_path,
-                }],
-                is_user_explicit: true,
-            };
-            let outcome = pipeline
-                .commit(&proposal, &basis, true)
-                .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-            Ok(JsonToolOutput::ok(&json!({
-                "outcome": format!("{outcome:?}"),
-                "git_branch": basis.git_branch,
-            })))
+        run_audited_tool(invocation, "MemoryDelete", |invocation| {
+            Box::pin(async move {
+                let turn = invocation.step_context.turn.clone();
+                let project_root =
+                    vellux_memory::resolve_project_memory_root(turn.config.cwd.as_path());
+                let args: MemoryTopicArgs = match extract_args(invocation.payload, "MemoryDelete") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &project_root)
+                    .join("memory");
+                let pipeline = MemoryCommitPipeline::new(&project_root, runtime_dir);
+                let basis = detect_git_basis(&project_root);
+                let topic_label = args.topic_path.clone();
+                let proposal = MemoryProposal {
+                    proposal_id: format!("mem-{}", &uuid::Uuid::new_v4().to_string()[..8]),
+                    producer: "tool".to_string(),
+                    git_basis: basis.clone(),
+                    base_index_hash: None,
+                    base_topic_hashes: BTreeMap::new(),
+                    ops: vec![MemoryOp::Delete {
+                        topic_path: args.topic_path,
+                    }],
+                    is_user_explicit: true,
+                };
+                let outcome = match pipeline.commit(&proposal, &basis, true) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            None,
+                        );
+                    }
+                };
+                match outcome {
+                    vellux_memory::CommitOutcome::Committed { .. } => {
+                        let card = Some(tool_card(format!("Memory · deleted {topic_label}"), ""));
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "outcome": format!("{outcome:?}"),
+                                "git_branch": basis.git_branch,
+                            }),
+                            card,
+                        )
+                    }
+                    vellux_memory::CommitOutcome::PartialCommitted {
+                        summary,
+                        recovery_ref,
+                    } => {
+                        let failed = summary
+                            .failed_topics
+                            .iter()
+                            .map(|(name, err)| format!("{name}: {err}"))
+                            .collect::<Vec<_>>()
+                            .join("; ");
+                        let done = if summary.applied_topics.is_empty() {
+                            summary.mutated_stages.join(", ")
+                        } else {
+                            summary.applied_topics.join(", ")
+                        };
+                        let partial_card = (!summary.applied_topics.is_empty()
+                            || !summary.mutated_stages.is_empty())
+                        .then(|| {
+                            tool_card(
+                                format!("Memory · partially deleted {topic_label}"),
+                                format!("completed: {done}; failed: {failed}"),
+                            )
+                        });
+                        VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(format!(
+                                "MemoryDelete partially committed (recovery_ref={recovery_ref}, completed=[{done}], failed=[{failed}])"
+                            )),
+                            partial_card,
+                        )
+                    }
+                    vellux_memory::CommitOutcome::Conflicted { .. } => VelluxToolOutcome::ok(
+                        &json!({
+                            "outcome": format!("{outcome:?}"),
+                            "git_branch": basis.git_branch,
+                        }),
+                        None,
+                    ),
+                }
+            })
         })
     }
 }
 impl CoreToolRuntime for MemoryDeleteHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for MemoryDeleteHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 // ============================================================================
@@ -3421,137 +4888,295 @@ impl ToolExecutor<ToolInvocation> for ChannelBridgeHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let state = VelluxToolsState::for_invocation(&invocation);
-            let args: ChannelBridgeArgs = extract_args(invocation.payload, "ChannelBridge")?;
-            match args.action.as_str() {
-                "bind" => {
-                    let server = args.server_name.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("server_name is required".to_string())
-                    })?;
-                    let mut bindings = state.channel_bindings.lock().map_err(|_| {
-                        FunctionCallError::RespondToModel("channel bindings lock poisoned".to_string())
-                    })?;
-                    let epoch = bindings.bind_server(
-                        &server,
-                        ChannelCapabilities {
-                            channel: true,
-                            permission: invocation.step_context.turn.config.vellux.channels.allow_permission_requests,
-                        },
-                        true,
-                    );
-                    drop(bindings);
-                    ensure_channel_notification_listener(&invocation.session);
-                    Ok(JsonToolOutput::ok(&json!({
-                        "server_name": server,
-                        "binding_epoch": epoch,
-                    })))
-                }
-                "status" => {
-                    let bindings = state.channel_bindings.lock().map_err(|_| {
-                        FunctionCallError::RespondToModel("channel bindings lock poisoned".to_string())
-                    })?;
-                    let readiness = args
-                        .server_name
-                        .as_deref()
-                        .map(|s| format!("{:?}", bindings.readiness(s)));
-                    Ok(JsonToolOutput::ok(&json!({
-                        "session_epoch": bindings.current_session_epoch(),
-                        "readiness": readiness,
-                    })))
-                }
-                "ingest_notice" => {
-                    let server = args.server_name.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("server_name is required".to_string())
-                    })?;
-                    let params = args.params.unwrap_or_else(|| json!({}));
-                    let notice = parse_channel_notice(&server, &params)
-                        .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                    let epoch = {
-                        let bindings = state.channel_bindings.lock().map_err(|_| {
-                            FunctionCallError::RespondToModel("channel bindings lock poisoned".to_string())
-                        })?;
-                        let binding = bindings.get(&server).filter(|b| b.active).ok_or_else(|| {
-                            FunctionCallError::RespondToModel(format!(
-                                "no active channel binding for server `{server}` on this session"
-                            ))
-                        })?;
-                        let epoch = vellux_core::ChannelBindingEpoch {
-                            session_instance_id: binding.session_instance_id.clone(),
-                            thread_id: binding.thread_id.clone(),
-                            session_epoch: binding.session_epoch,
-                            server_name: binding.server_name.clone(),
-                            binding_epoch: binding.binding_epoch,
-                        };
-                        bindings
-                            .validate_epoch(&epoch, true)
-                            .map_err(|e| FunctionCallError::RespondToModel(e.to_string()))?;
-                        epoch
+        run_audited_tool(invocation, "ChannelBridge", |invocation| {
+            Box::pin(async move {
+                let state = VelluxToolsState::for_invocation(&invocation);
+                let args: ChannelBridgeArgs =
+                    match extract_args(invocation.payload, "ChannelBridge") {
+                        Ok(args) => args,
+                        Err(err) => return VelluxToolOutcome::err(err, None),
                     };
-                    let delivery_id = format!("ch-{}", &uuid::Uuid::new_v4().to_string()[..8]);
-                    let raw_msg_id = notice.meta.get("message_id").cloned();
-                    let accepted = state
-                        .channel_deliveries
-                        .lock()
-                        .map(|mut d| d.register_enqueued(delivery_id.clone(), &server, raw_msg_id, Some(epoch)))
-                        .unwrap_or(true);
-                    if !accepted {
-                        return Ok(JsonToolOutput::ok(&json!({
-                            "ingested": false,
-                            "duplicate": true,
-                            "server_name": server,
-                        })));
+                match args.action.as_str() {
+                    "bind" => {
+                        let Some(server) = args.server_name else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "server_name is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let epoch = {
+                            let mut bindings = match state.channel_bindings.lock() {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "channel bindings lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            bindings.bind_server(
+                                &server,
+                                ChannelCapabilities {
+                                    channel: true,
+                                    permission: invocation
+                                        .step_context
+                                        .turn
+                                        .config
+                                        .vellux
+                                        .channels
+                                        .allow_permission_requests,
+                                },
+                                true,
+                            )
+                        };
+                        ensure_channel_notification_listener(&invocation.session);
+                        let card = tool_card(format!("Channel · bound {server}"), "");
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "server_name": server,
+                                "binding_epoch": epoch,
+                            }),
+                            Some(card),
+                        )
                     }
-                    let xml = format!(
-                        "<channel source=\"{}\">\n{}\n</channel>",
-                        notice.server_name, notice.content
-                    );
-                    deliver_background_notification(&invocation.session, "vellux_channel", xml).await;
-                    Ok(JsonToolOutput::ok(&json!({
-                        "ingested": true,
-                        "delivery_id": delivery_id,
-                        "server_name": server,
-                    })))
+                    "status" => {
+                        let bindings = match state.channel_bindings.lock() {
+                            Ok(b) => b,
+                            Err(_) => {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(
+                                        "channel bindings lock poisoned".to_string(),
+                                    ),
+                                    None,
+                                );
+                            }
+                        };
+                        let readiness = args
+                            .server_name
+                            .as_deref()
+                            .map(|s| format!("{:?}", bindings.readiness(s)));
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "session_epoch": bindings.current_session_epoch(),
+                                "readiness": readiness,
+                            }),
+                            None,
+                        )
+                    }
+                    "ingest_notice" => {
+                        let Some(server) = args.server_name else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "server_name is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let params = args.params.unwrap_or_else(|| json!({}));
+                        let notice = match parse_channel_notice(&server, &params) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(e.to_string()),
+                                    None,
+                                );
+                            }
+                        };
+                        let epoch = {
+                            let bindings = match state.channel_bindings.lock() {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "channel bindings lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let Some(binding) = bindings.get(&server).filter(|b| b.active) else {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(format!(
+                                        "no active channel binding for server `{server}` on this session"
+                                    )),
+                                    None,
+                                );
+                            };
+                            let epoch = vellux_core::ChannelBindingEpoch {
+                                session_instance_id: binding.session_instance_id.clone(),
+                                thread_id: binding.thread_id.clone(),
+                                session_epoch: binding.session_epoch,
+                                server_name: binding.server_name.clone(),
+                                binding_epoch: binding.binding_epoch,
+                            };
+                            if let Err(e) = bindings.validate_epoch(&epoch, true) {
+                                return VelluxToolOutcome::err(
+                                    FunctionCallError::RespondToModel(e.to_string()),
+                                    None,
+                                );
+                            }
+                            epoch
+                        };
+                        let delivery_id = format!("ch-{}", uuid::Uuid::new_v4());
+                        let raw_msg_id = notice.meta.get("message_id").cloned();
+                        let accepted = state
+                            .channel_deliveries
+                            .lock()
+                            .map(|mut d| {
+                                d.register_enqueued(
+                                    delivery_id.clone(),
+                                    &server,
+                                    raw_msg_id,
+                                    Some(epoch.clone()),
+                                )
+                            })
+                            .unwrap_or(true);
+                        if !accepted {
+                            return VelluxToolOutcome::ok(
+                                &json!({
+                                    "ingested": false,
+                                    "duplicate": true,
+                                    "server_name": server,
+                                }),
+                                None,
+                            );
+                        }
+                        if !is_channel_binding_epoch_still_valid(&invocation.session, &epoch) {
+                            release_channel_stale_reservation(
+                                &invocation.session,
+                                &delivery_id,
+                                "channel binding epoch expired before delivery",
+                            );
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(format!(
+                                    "channel binding epoch for `{server}` expired before delivery"
+                                )),
+                                None,
+                            );
+                        }
+                        let xml = format!(
+                            "<channel source=\"{}\">\n{}\n</channel>",
+                            notice.server_name, notice.content
+                        );
+                        let card = VelluxCard::new(
+                            VelluxCardKind::CrossSessionReceived,
+                            format!("channel:{}", notice.server_name),
+                            &notice.content,
+                        );
+                        deliver_channel_background_notification(
+                            &invocation.session,
+                            xml,
+                            card,
+                            epoch,
+                            delivery_id.clone(),
+                        )
+                        .await;
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "ingested": true,
+                                "delivery_id": delivery_id,
+                                "server_name": server,
+                            }),
+                            None,
+                        )
+                    }
+                    "permission_reply" => {
+                        let Some(server) = args.server_name else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "server_name is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let Some(request_id) = args.request_id else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "request_id is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let Some(behavior) = args.behavior else {
+                            return VelluxToolOutcome::err(
+                                FunctionCallError::RespondToModel(
+                                    "behavior is required".to_string(),
+                                ),
+                                None,
+                            );
+                        };
+                        let outcome = {
+                            let bindings = match state.channel_bindings.lock() {
+                                Ok(b) => b,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "channel bindings lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            let mut relay = match state.permission_relay.lock() {
+                                Ok(r) => r,
+                                Err(_) => {
+                                    return VelluxToolOutcome::err(
+                                        FunctionCallError::RespondToModel(
+                                            "permission relay lock poisoned".to_string(),
+                                        ),
+                                        None,
+                                    );
+                                }
+                            };
+                            relay.handle_remote_reply(
+                                &RemotePermissionReply {
+                                    request_id,
+                                    server_name: server.clone(),
+                                    behavior,
+                                },
+                                &bindings,
+                            )
+                        };
+                        let card = match outcome {
+                            PermissionDecisionOutcome::Accepted(accepted) => Some(tool_card(
+                                format!("Channel · permission {accepted:?} ({server})"),
+                                "",
+                            )),
+                            PermissionDecisionOutcome::Ignored { .. } => None,
+                        };
+                        VelluxToolOutcome::ok(
+                            &json!({
+                                "outcome": format!("{outcome:?}"),
+                            }),
+                            card,
+                        )
+                    }
+                    other => VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(format!(
+                            "unsupported ChannelBridge action `{other}`"
+                        )),
+                        None,
+                    ),
                 }
-                "permission_reply" => {
-                    let server = args.server_name.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("server_name is required".to_string())
-                    })?;
-                    let request_id = args.request_id.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("request_id is required".to_string())
-                    })?;
-                    let behavior = args.behavior.ok_or_else(|| {
-                        FunctionCallError::RespondToModel("behavior is required".to_string())
-                    })?;
-                    let bindings = state.channel_bindings.lock().map_err(|_| {
-                        FunctionCallError::RespondToModel("channel bindings lock poisoned".to_string())
-                    })?;
-                    let mut relay = state.permission_relay.lock().map_err(|_| {
-                        FunctionCallError::RespondToModel("permission relay lock poisoned".to_string())
-                    })?;
-                    let outcome = relay.handle_remote_reply(
-                        &RemotePermissionReply {
-                            request_id,
-                            server_name: server,
-                            behavior,
-                        },
-                        &bindings,
-                    );
-                    Ok(JsonToolOutput::ok(&json!({
-                        "outcome": format!("{outcome:?}"),
-                    })))
-                }
-                other => Err(FunctionCallError::RespondToModel(format!(
-                    "unsupported ChannelBridge action `{other}`"
-                ))),
-            }
+            })
         })
     }
 }
 impl CoreToolRuntime for ChannelBridgeHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for ChannelBridgeHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
 }
 
 // ============================================================================
@@ -3580,15 +5205,52 @@ impl RegisteredPeerSession {
     }
 }
 
+const SENT_MESSAGE_OWNER_CAP: usize = 512;
+
 struct ProcessPeerInbox {
     handle: UdsInboxHandle,
     sessions: Vec<RegisteredPeerSession>,
     next_wait_token: u64,
+    sent_message_owners: VecDeque<(String, Weak<Session>)>,
 }
 
 impl ProcessPeerInbox {
+    fn record_sent_message(&mut self, msg_id: String, owner: Weak<Session>) {
+        if msg_id.is_empty() {
+            return;
+        }
+        self.sent_message_owners.retain(|(id, _)| id != &msg_id);
+        if self.sent_message_owners.len() >= SENT_MESSAGE_OWNER_CAP {
+            self.sent_message_owners.pop_front();
+        }
+        self.sent_message_owners.push_back((msg_id, owner));
+    }
+
+    fn remove_sent_message_owner(&mut self, msg_id: &str) {
+        self.sent_message_owners.retain(|(id, _)| id != msg_id);
+    }
+
+    /// Resolves the originating sender session (primary, subagent, or ephemeral) for a
+    /// `DeliveryReceipt` without removing the entry so duplicate or multi-stage receipts
+    /// still route back to the same originator until FIFO eviction.
+    fn find_sent_message_owner(&self, orig_msg_id: &str) -> Option<Option<Arc<Session>>> {
+        let (_, owner) = self
+            .sent_message_owners
+            .iter()
+            .rev()
+            .find(|(id, _)| id == orig_msg_id)?;
+        Some(
+            owner
+                .upgrade()
+                .filter(|sess| !sess.shutting_down.is_cancelled()),
+        )
+    }
+
     fn prune_dead(&mut self) {
         self.sessions.retain(|entry| entry.session.strong_count() > 0);
+        // Keep dead Weak<Session> entries in `sent_message_owners` until 512-entry FIFO eviction
+        // so late receipts for an unloaded session return `Some(None)` instead of falling back to
+        // another unrelated live session in the same process.
     }
 
     fn has_live_persistent(&self) -> bool {
@@ -3661,9 +5323,6 @@ fn process_peer_inbox() -> &'static Mutex<Option<ProcessPeerInbox>> {
     PROCESS_PEER_INBOX.get_or_init(|| Mutex::new(None))
 }
 
-const CROSS_SESSION_PREVIEW_MAX_CHARS: usize = 600;
-const CROSS_SESSION_PREVIEW_MAX_LINES: usize = 8;
-
 fn short_id_prefix(s: &str, max_chars: usize) -> String {
     s.chars().take(max_chars).collect()
 }
@@ -3682,59 +5341,33 @@ fn extract_cross_session_body(wrapped: &str) -> String {
     inner.replace("&lt;/cross-session-message&gt;", "</cross-session-message>")
 }
 
-fn format_cross_session_preview(body: &str) -> String {
-    let trimmed = body.trim();
-    let mut lines = Vec::new();
-    let mut char_count = 0usize;
-    let mut truncated = false;
-    for (idx, line) in trimmed.lines().enumerate() {
-        if idx >= CROSS_SESSION_PREVIEW_MAX_LINES {
-            truncated = true;
-            break;
-        }
-        let line_chars = line.chars().count();
-        if char_count + line_chars > CROSS_SESSION_PREVIEW_MAX_CHARS {
-            let remaining = CROSS_SESSION_PREVIEW_MAX_CHARS.saturating_sub(char_count);
-            let partial: String = line.chars().take(remaining).collect();
-            if !partial.is_empty() {
-                lines.push(partial);
-            }
-            truncated = true;
-            break;
-        }
-        char_count += line_chars + 1;
-        lines.push(line.to_string());
-    }
-    if truncated {
-        if let Some(last) = lines.last_mut() {
-            last.push('…');
-        } else {
-            lines.push("…".to_string());
-        }
-    }
-    lines.join("\n")
-}
-
-async fn emit_cross_session_ui_event(
-    session: &Session,
-    sub_id: String,
-    direction_symbol: &str,
-    peer_label: &str,
-    body: &str,
-) {
-    let clean_peer = peer_label.replace(['\r', '\n'], " ");
-    let preview = format_cross_session_preview(body);
-    let message = if preview.is_empty() {
-        format!("[cross-session {direction_symbol} {clean_peer}]")
-    } else {
-        format!("[cross-session {direction_symbol} {clean_peer}]\n{preview}")
-    };
+async fn emit_vellux_warning_event(session: &Session, sub_id: String, card: &VelluxCard) {
     session
         .send_event_raw(Event {
             id: sub_id,
-            msg: EventMsg::Warning(WarningEvent { message }),
+            msg: EventMsg::Warning(WarningEvent {
+                message: card.to_warning_text(),
+            }),
         })
         .await;
+}
+
+pub(crate) async fn emit_vellux_card_turn_item(
+    session: &Session,
+    turn_context: &TurnContext,
+    card: VelluxCard,
+    is_steer: bool,
+) {
+    let item = TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+        id: session.context_ids.next_turn_item_id().to_string(),
+        name: VELLUX_EVENT_NAME.to_owned(),
+        namespace: Some(VELLUX_EVENT_NAMESPACE.to_owned()),
+        output: FunctionCallOutputBody::Text(card.to_json_text()),
+        kind: None,
+        is_steer,
+    });
+    session.emit_turn_item_started(turn_context, &item).await;
+    session.emit_turn_item_completed(turn_context, item).await;
 }
 
 /// Starts or rebinds the process-singleton local cross-session UDS inbox for a primary session.
@@ -3822,32 +5455,43 @@ pub(crate) fn ensure_peer_inbox_running(
             handle,
             sessions: vec![entry],
             next_wait_token: 1,
+            sent_message_owners: VecDeque::new(),
         });
     }
 
     tokio::spawn(async move {
         while let Some(event) = rx.recv().await {
-            let target_session_override = match &event {
-                InboundPeerEvent::PeerMessage {
-                    target_session_id, ..
-                } if !target_session_id.is_empty() => Some(target_session_id.clone()),
-                _ => None,
-            };
             let live_session = process_peer_inbox()
                 .lock()
                 .ok()
                 .and_then(|mut g| {
                     let inbox = g.as_mut()?;
                     inbox.prune_dead();
-                    if let Some(target_id) = target_session_override.as_deref() {
-                        inbox
+                    match &event {
+                        InboundPeerEvent::PeerMessage {
+                            target_session_id, ..
+                        } if !target_session_id.is_empty() => inbox
                             .sessions
                             .iter()
                             .rev()
-                            .find(|entry| entry.thread_id.to_string() == target_id)
-                            .and_then(|entry| entry.session.upgrade())
-                    } else {
-                        inbox.active_session()
+                            .find(|entry| entry.thread_id.to_string() == *target_session_id)
+                            .and_then(|entry| entry.session.upgrade()),
+                        InboundPeerEvent::DeliveryReceipt {
+                            orig_msg_id: Some(orig_id),
+                            ..
+                        } if !orig_id.is_empty() => {
+                            // Never guess or fall back to an unrelated session when a receipt
+                            // carries a specific orig_msg_id whose sender is unknown or gone.
+                            inbox.find_sent_message_owner(orig_id).flatten()
+                        }
+                        InboundPeerEvent::DeliveryReceipt { .. } => {
+                            if inbox.sessions.len() == 1 {
+                                inbox.active_session()
+                            } else {
+                                None
+                            }
+                        }
+                        _ => inbox.active_session(),
                     }
                 });
             let Some(live_session) = live_session else {
@@ -3855,7 +5499,6 @@ pub(crate) fn ensure_peer_inbox_running(
             };
             match event {
                 InboundPeerEvent::PeerMessage {
-                    msg_id,
                     from,
                     from_name,
                     wrapped_content,
@@ -3866,11 +5509,18 @@ pub(crate) fn ensure_peer_inbox_running(
                         .filter(|name| !name.trim().is_empty())
                         .unwrap_or(from.as_str());
                     let body = extract_cross_session_body(&wrapped_content);
-                    let sub_id = format!("vellux-peer-{}", short_id_prefix(&msg_id, 8));
-                    emit_cross_session_ui_event(&live_session, sub_id, "←", peer_label, &body)
-                        .await;
-                    deliver_background_notification(&live_session, "vellux_peer", wrapped_content)
-                        .await;
+                    let card = VelluxCard::new(
+                        VelluxCardKind::CrossSessionReceived,
+                        peer_label,
+                        &body,
+                    );
+                    deliver_background_notification(
+                        &live_session,
+                        "vellux_peer",
+                        wrapped_content,
+                        Some(card),
+                    )
+                    .await;
                 }
                 InboundPeerEvent::DeliveryReceipt {
                     orig_msg_id,
@@ -3878,28 +5528,32 @@ pub(crate) fn ensure_peer_inbox_running(
                     reason,
                     from,
                 } => {
-                    let peer_label = from.as_deref().unwrap_or("peer");
+                    let peer_label = from
+                        .as_deref()
+                        .filter(|name| !name.trim().is_empty())
+                        .unwrap_or("peer");
                     let ui_summary = match reason.as_deref().filter(|r| !r.is_empty()) {
                         Some(r) => format!("status={status}: {r}"),
                         None => format!("status={status}"),
                     };
-                    let sub_id = format!(
-                        "vellux-rcpt-{}",
-                        orig_msg_id
-                            .as_deref()
-                            .map(|id| short_id_prefix(id, 8))
-                            .unwrap_or_else(|| "notice".to_string())
-                    );
-                    emit_cross_session_ui_event(&live_session, sub_id, "ⓘ", peer_label, &ui_summary)
-                        .await;
                     let notice = format!(
                         "[Cross-session delivery notice] status={status} orig_msg_id={} from={} reason={}",
                         orig_msg_id.as_deref().unwrap_or("(none)"),
                         from.as_deref().unwrap_or("unknown"),
                         reason.as_deref().unwrap_or("none"),
                     );
-                    deliver_background_notification(&live_session, "vellux_peer_receipt", notice)
-                        .await;
+                    let card = VelluxCard::new(
+                        VelluxCardKind::CrossSessionNotice,
+                        peer_label,
+                        &ui_summary,
+                    );
+                    deliver_background_notification(
+                        &live_session,
+                        "vellux_peer_receipt",
+                        notice,
+                        Some(card),
+                    )
+                    .await;
                 }
                 InboundPeerEvent::InboundBlocked {
                     msg_id,
@@ -3914,8 +5568,12 @@ pub(crate) fn ensure_peer_inbox_running(
                         .unwrap_or(from.as_str());
                     let sub_id = format!("vellux-blk-{}", short_id_prefix(&msg_id, 8));
                     let ui_summary = format!("blocked ({status}: {reason}; not delivered)");
-                    emit_cross_session_ui_event(&live_session, sub_id, "ⓘ", peer_label, &ui_summary)
-                        .await;
+                    let card = VelluxCard::new(
+                        VelluxCardKind::CrossSessionNotice,
+                        peer_label,
+                        &ui_summary,
+                    );
+                    emit_vellux_warning_event(&live_session, sub_id, &card).await;
                 }
                 InboundPeerEvent::RenameRequested { name } => {
                     update_peer_inbox_name_for_thread(live_session.thread_id, &name);
@@ -4045,7 +5703,7 @@ pub(crate) fn ensure_channel_notification_listener(session: &Arc<Session>) {
                 let Ok(notice) = parse_channel_notice(&server, &params) else {
                     continue;
                 };
-                let delivery_id = format!("ch-{}", &uuid::Uuid::new_v4().to_string()[..8]);
+                let delivery_id = format!("ch-{}", uuid::Uuid::new_v4());
                 let raw_msg_id = notice.meta.get("message_id").cloned();
                 let accepted = state
                     .channel_deliveries
@@ -4062,21 +5720,30 @@ pub(crate) fn ensure_channel_notification_listener(session: &Arc<Session>) {
                     .ok()
                     .is_some_and(|bindings| bindings.validate_epoch(&epoch, true).is_ok());
                 if !still_valid {
+                    release_channel_stale_reservation(
+                        &live_session,
+                        &delivery_id,
+                        "channel binding epoch expired before delivery",
+                    );
                     continue;
                 }
-                emit_cross_session_ui_event(
-                    &live_session,
-                    delivery_id,
-                    "←",
-                    &format!("channel:{}", notice.server_name),
-                    &notice.content,
-                )
-                .await;
                 let xml = format!(
                     "<channel source=\"{}\">\n{}\n</channel>",
                     notice.server_name, notice.content
                 );
-                deliver_background_notification(&live_session, "vellux_channel", xml).await;
+                let card = VelluxCard::new(
+                    VelluxCardKind::CrossSessionReceived,
+                    format!("channel:{}", notice.server_name),
+                    &notice.content,
+                );
+                deliver_channel_background_notification(
+                    &live_session,
+                    xml,
+                    card,
+                    epoch,
+                    delivery_id,
+                )
+                .await;
             }
         }
     });
@@ -4360,88 +6027,203 @@ impl ToolExecutor<ToolInvocation> for SendMessageHandler {
         })
     }
     fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
-        Box::pin(async move {
-            let args: SendMessageArgs = extract_args(invocation.payload, "SendMessage")?;
-            if args.message.trim().is_empty() {
-                return Err(FunctionCallError::RespondToModel(
-                    "SendMessage `message` must not be empty.".to_string(),
-                ));
-            }
-            let cfg = &invocation.step_context.turn.config;
-            let Some(sessions_dir) = resolve_sessions_dir(
-                cfg.vellux.channels.peer_inbox_scope,
-                cfg.codex_home.as_path(),
-            ) else {
-                return Err(FunctionCallError::RespondToModel(
-                    "Local cross-session messaging is disabled (`peer_inbox_scope = \"off\"`)."
-                        .to_string(),
-                ));
-            };
+        run_audited_tool(invocation, "SendMessage", |invocation| {
+            Box::pin(async move {
+                let args: SendMessageArgs = match extract_args(invocation.payload, "SendMessage") {
+                    Ok(args) => args,
+                    Err(err) => return VelluxToolOutcome::err(err, None),
+                };
+                if args.message.trim().is_empty() {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "SendMessage `message` must not be empty.".to_string(),
+                        ),
+                        None,
+                    );
+                }
+                let cfg = &invocation.step_context.turn.config;
+                let Some(sessions_dir) = resolve_sessions_dir(
+                    cfg.vellux.channels.peer_inbox_scope,
+                    cfg.codex_home.as_path(),
+                ) else {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(
+                            "Local cross-session messaging is disabled (`peer_inbox_scope = \"off\"`)."
+                                .to_string(),
+                        ),
+                        None,
+                    );
+                };
 
-            let (own_socket, own_name) = process_peer_inbox()
-                .lock()
-                .ok()
-                .and_then(|g| {
-                    g.as_ref().map(|inbox| {
-                        let (name, _tok) = inbox.handle.identity_summary();
-                        (
-                            Some(inbox.handle.socket_path.to_string_lossy().to_string()),
-                            Some(name),
-                        )
+                let (own_socket, own_name) = process_peer_inbox()
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref().map(|inbox| {
+                            let (name, _tok) = inbox.handle.identity_summary();
+                            (
+                                Some(inbox.handle.socket_path.to_string_lossy().to_string()),
+                                Some(name),
+                            )
+                        })
                     })
-                })
-                .unwrap_or((None, None));
+                    .unwrap_or((None, None));
 
-            let peers = list_local_peers(&sessions_dir, Some(std::process::id())).map_err(|e| {
-                FunctionCallError::RespondToModel(format!("failed to scan local peers: {e}"))
-            })?;
-            let target = resolve_peer_target(&args.to, &peers, own_socket.as_deref()).map_err(
-                |e| FunctionCallError::RespondToModel(e.to_string()),
-            )?;
+                let peers = match list_local_peers(&sessions_dir, Some(std::process::id())) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(format!(
+                                "failed to scan local peers: {e}"
+                            )),
+                            None,
+                        );
+                    }
+                };
+                let target = match resolve_peer_target(&args.to, &peers, own_socket.as_deref()) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(e.to_string()),
+                            None,
+                        );
+                    }
+                };
 
-            let from_mode = peer_from_mode(invocation.step_context.settings.approval_policy());
-            let result = send_uds_user_message(
-                &sessions_dir,
-                &target.socket_path,
-                &target.token,
-                own_socket.as_deref(),
-                own_name.as_deref(),
-                Some(from_mode),
-                &args.message,
-                &[],
-            )
-            .await
-            .map_err(|e| {
-                FunctionCallError::RespondToModel(format!(
-                    "failed to deliver cross-session message to `{}`: {e}",
-                    target.token
-                ))
-            })?;
+                let from_mode =
+                    peer_from_mode(invocation.step_context.settings.approval_policy());
+                // Register msg_id owner BEFORE writing to the socket so fast refusal/status
+                // receipts (especially during macOS post-flush linger) never outrace registration.
+                let msg_id = uuid::Uuid::new_v4().to_string();
+                if let Ok(mut guard) = process_peer_inbox().lock()
+                    && let Some(inbox) = guard.as_mut()
+                {
+                    inbox.record_sent_message(msg_id.clone(), Arc::downgrade(&invocation.session));
+                }
+                let result = send_uds_user_message_with_id(
+                    &sessions_dir,
+                    &target.socket_path,
+                    &target.token,
+                    own_socket.as_deref(),
+                    own_name.as_deref(),
+                    Some(from_mode),
+                    &args.message,
+                    &[],
+                    msg_id.clone(),
+                    Some(&invocation.cancellation_token),
+                )
+                .await;
+                let result = match result {
+                    Ok(r) => r,
+                    Err(vellux_channels::UdsInboxError::CancelledBeforeWrite) => {
+                        if let Ok(mut guard) = process_peer_inbox().lock()
+                            && let Some(inbox) = guard.as_mut()
+                        {
+                            inbox.remove_sent_message_owner(&msg_id);
+                        }
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(
+                                "SendMessage cancelled before delivery completed.".to_string(),
+                            ),
+                            None,
+                        );
+                    }
+                    Err(e) => {
+                        if let Ok(mut guard) = process_peer_inbox().lock()
+                            && let Some(inbox) = guard.as_mut()
+                        {
+                            inbox.remove_sent_message_owner(&msg_id);
+                        }
+                        return VelluxToolOutcome::err(
+                            FunctionCallError::RespondToModel(format!(
+                                "failed to deliver cross-session message to `{}`: {e}",
+                                target.token
+                            )),
+                            None,
+                        );
+                    }
+                };
 
-            emit_cross_session_ui_event(
-                &invocation.session,
-                invocation.step_context.turn.sub_id.clone(),
-                "→",
-                &result.to_token,
-                &args.message,
-            )
-            .await;
-
-            Ok(JsonToolOutput::ok(&json!({
-                "sent": true,
-                "msg_id": result.msg_id,
-                "to": result.to_token,
-                "address": result.to_address,
-                "authenticated": result.authenticated,
-                "note": "Delivered to target session's local UDS inbox. If the peer replies, a notification will arrive automatically."
-            })))
+                let card = VelluxCard::new(
+                    VelluxCardKind::CrossSessionSent,
+                    &result.to_token,
+                    &args.message,
+                );
+                VelluxToolOutcome::ok(
+                    &json!({
+                        "sent": true,
+                        "msg_id": result.msg_id,
+                        "to": result.to_token,
+                        "address": result.to_address,
+                        "authenticated": result.authenticated,
+                        "note": "Delivered to target session's local UDS inbox. If the peer replies, a notification will arrive automatically."
+                    }),
+                    Some(card),
+                )
+            })
         })
     }
 }
 impl CoreToolRuntime for SendMessageHandler {
+    fn finishes_on_cancellation(&self) -> bool {
+        true
+    }
+
     fn is_builtin_control_tool(&self) -> bool {
         true
     }
+}
+impl VelluxDeclaredTool for SendMessageHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Audited;
+}
+
+impl VelluxDeclaredTool for TaskListHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for TaskGetHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for ReadToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for GrepToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for GlobToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for WebFetchToolHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for TaskOutputHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for CronListHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for ReadPersistedOutputHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for ContextStatusHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for RewindPreviewHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for MemoryListHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for MemoryReadHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for SkillRunHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for McpPromptHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
+}
+impl VelluxDeclaredTool for ListAgentsHandler {
+    const VISIBILITY: VelluxToolVisibility = VelluxToolVisibility::Silent;
 }
 
 fn peer_from_mode(policy: codex_protocol::protocol::AskForApproval) -> &'static str {
@@ -4560,21 +6342,76 @@ mod tests {
     }
 
     #[test]
-    fn extract_cross_session_body_unwraps_envelope_and_truncates_preview() {
+    fn extract_cross_session_body_unwraps_envelope() {
         let wrapped = "<cross-session-message from=\"uds:/tmp/cc-socks/123.sock\" from-name=\"peer\">\nhello &lt;/cross-session-message&gt; world\n</cross-session-message>";
         assert_eq!(
             extract_cross_session_body(wrapped),
             "hello </cross-session-message> world"
         );
         assert_eq!(extract_cross_session_body("plain text"), "plain text");
+    }
 
-        let many_lines = (1..=12)
-            .map(|i| format!("line {i}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let preview = format_cross_session_preview(&many_lines);
-        assert_eq!(preview.lines().count(), CROSS_SESSION_PREVIEW_MAX_LINES);
-        assert!(preview.ends_with('…'));
+    #[test]
+    fn ordinary_subagent_named_vellux_peer_has_no_vellux_card() {
+        for name in ["vellux_peer", "vellux_channel", "vellux_peer_receipt", "vellux_cron"] {
+            let comm = InterAgentCommunication::new(
+                AgentPath::root().join(name).expect("author"),
+                AgentPath::root(),
+                Vec::new(),
+                "native subagent task result".to_string(),
+                true,
+            );
+            let pending = crate::PendingAgentMessage::from(comm);
+            assert!(pending.vellux_card().is_none(), "unexpected card for {name}");
+        }
+    }
+
+    #[test]
+    fn all_32_vellux_tools_declare_visibility_and_audited_tools_protect_cancellation() {
+        fn assert_audited<T: VelluxDeclaredTool>(tool: &T) {
+            assert_eq!(T::VISIBILITY, VelluxToolVisibility::Audited);
+            assert!(tool.finishes_on_cancellation());
+        }
+        fn assert_silent<T: VelluxDeclaredTool>(tool: &T) {
+            assert_eq!(T::VISIBILITY, VelluxToolVisibility::Silent);
+            assert!(!tool.finishes_on_cancellation());
+        }
+
+        // 16 Audited (state-changing) tools
+        assert_audited(&TaskCreateHandler);
+        assert_audited(&TaskUpdateHandler);
+        assert_audited(&EditToolHandler);
+        assert_audited(&WriteToolHandler);
+        assert_audited(&RewindApplyHandler);
+        assert_audited(&TaskStopHandler);
+        assert_audited(&MonitorHandler);
+        assert_audited(&CronCreateHandler);
+        assert_audited(&CronDeleteHandler);
+        assert_audited(&EnterWorktreeHandler);
+        assert_audited(&ExitWorktreeHandler);
+        assert_audited(&ChannelBridgeHandler);
+        assert_audited(&MemoryWriteHandler);
+        assert_audited(&MemoryDeleteHandler);
+        assert_audited(&SendMessageHandler);
+        assert_audited(&WorkflowHandler);
+
+        // 16 Silent (read-only or non-audited helper) tools
+        assert_silent(&TaskListHandler);
+        assert_silent(&TaskGetHandler);
+        assert_silent(&ReadToolHandler);
+        assert_silent(&GrepToolHandler);
+        assert_silent(&GlobToolHandler);
+        assert_silent(&WebFetchToolHandler);
+        assert_silent(&ReadPersistedOutputHandler);
+        assert_silent(&ContextStatusHandler);
+        assert_silent(&RewindPreviewHandler);
+        assert_silent(&SkillRunHandler);
+        assert_silent(&TaskOutputHandler);
+        assert_silent(&CronListHandler);
+        assert_silent(&McpPromptHandler);
+        assert_silent(&MemoryListHandler);
+        assert_silent(&MemoryReadHandler);
+        assert_silent(&ListAgentsHandler);
     }
 
     #[test]
@@ -4629,6 +6466,131 @@ mod tests {
             "/mcp__demo__summarize"
         );
         Ok(())
+    }
+
+    #[test]
+    fn workflow_repeat_cancel_while_converging_keeps_cancelling_run_state() {
+        let mut wf = WorkflowOrchestrator::start(
+            "wf-repeat",
+            true,
+            vellux_core::TasksMode::CcTaskGraph,
+            vec![vec![("i1".to_string(), "work".to_string(), None)]],
+        )
+        .expect("workflow start");
+        let _ = wf.next_stage_dispatch();
+        let first_inflight = wf.request_cancel().expect("first cancel");
+        assert_eq!(first_inflight, vec!["i1".to_string()]);
+        assert_eq!(
+            wf.summary().run_state,
+            vellux_agents::WorkflowRunState::Cancelling
+        );
+        // Repeat cancel while still converging returns empty newly-transitioned list,
+        // but run_state remains Cancelling (must NOT be misreported as Cancelled).
+        let second_inflight = wf.request_cancel().expect("second cancel");
+        assert!(second_inflight.is_empty());
+        assert_eq!(
+            wf.summary().run_state,
+            vellux_agents::WorkflowRunState::Cancelling
+        );
+    }
+
+    #[test]
+    fn pending_agent_message_tracks_requeueable_card_and_channel_delivery_id() {
+        let comm = InterAgentCommunication::new(
+            AgentPath::root().join("vellux_channel").expect("path"),
+            AgentPath::root(),
+            Vec::new(),
+            "<channel source=\"demo\">hi</channel>".to_string(),
+            true,
+        );
+        let card = VelluxCard::new(VelluxCardKind::CrossSessionReceived, "channel:demo", "hi");
+        let pending = crate::PendingAgentMessage::from(comm)
+            .with_vellux_card(card)
+            .with_channel_delivery_id("ch-12345678".to_string());
+        assert!(pending.is_requeueable_unread());
+        assert_eq!(pending.channel_delivery_id(), Some("ch-12345678"));
+        assert!(!pending.queued_notice_sent);
+        let requeued = pending
+            .into_requeueable_unread()
+            .expect("vellux card message must requeue on abort");
+        assert_eq!(requeued.channel_delivery_id(), Some("ch-12345678"));
+    }
+
+    #[tokio::test]
+    async fn send_uds_user_message_with_id_cancels_before_write_without_touching_socket() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = send_uds_user_message_with_id(
+            tmp.path(),
+            "/tmp/nonexistent-vellux-test.sock",
+            "peer",
+            None,
+            None,
+            None,
+            "hello",
+            &[],
+            "msg-pre-cancel".to_string(),
+            Some(&cancel),
+        )
+        .await
+        .expect_err("pre-cancelled send must fail before write");
+        assert!(matches!(
+            err,
+            vellux_channels::UdsInboxError::CancelledBeforeWrite
+        ));
+    }
+
+    #[test]
+    fn task_update_completion_cancel_rolls_back_pending_gate_to_in_progress() {
+        let mut graph = SharedTaskGraph::default();
+        let created = graph
+            .create_task("build".to_string(), "desc".to_string(), vec![], Ok(()))
+            .expect("create");
+        let tid = created.id;
+        graph.claim_task(&tid, "owner-1".to_string()).expect("claim");
+        let ticket = graph
+            .submit_for_completion(&tid, "owner-1")
+            .expect("submit_for_completion");
+        assert_eq!(
+            graph.get(&tid).map(|t| t.status),
+            Some(vellux_tools::TaskStatus::PendingCompletionGate)
+        );
+        // Simulates cancellation rollback releasing the pending gate back to InProgress.
+        assert!(
+            graph
+                .finalize_completion(&ticket, Err("TaskUpdate cancelled".to_string()))
+                .is_err()
+        );
+        assert_eq!(
+            graph.get(&tid).map(|t| t.status),
+            Some(vellux_tools::TaskStatus::InProgress)
+        );
+        // Original owner can immediately retry completion without manual release/re-claim.
+        let retry_ticket = graph
+            .submit_for_completion(&tid, "owner-1")
+            .expect("retry submit_for_completion");
+        assert!(graph.finalize_completion(&retry_ticket, Ok(())).is_ok());
+        assert_eq!(
+            graph.get(&tid).map(|t| t.status),
+            Some(vellux_tools::TaskStatus::Completed)
+        );
+    }
+
+    #[test]
+    fn monitor_100th_batch_card_preserves_polling_notice_after_preview_truncation() {
+        let cap_header = "[Notification cap (100 batches) reached; poll TaskOutput (256 KiB rolling buffer) for further output]";
+        let twenty_lines = (1..=20)
+            .map(|i| format!("log line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = format!("{cap_header}\n(20 lines)\n{twenty_lines}");
+        let card = VelluxCard::new(VelluxCardKind::MonitorEvent, "mon-1", body);
+        assert!(
+            card.body.contains("TaskOutput"),
+            "polling notice must remain visible on first line after preview cap: {}",
+            card.body
+        );
     }
 
     #[test]

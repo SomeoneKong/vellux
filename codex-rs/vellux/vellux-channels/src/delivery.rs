@@ -47,7 +47,7 @@ pub struct DeliveryRecord {
 pub struct DeliveryTracker {
     records: BTreeMap<String, DeliveryRecord>,
     dispatched_ids: HashSet<String>,
-    seen_server_msg_ids: HashSet<(String, String)>,
+    seen_server_msg_ids: BTreeMap<(String, String), String>,
 }
 
 impl DeliveryTracker {
@@ -57,6 +57,8 @@ impl DeliveryTracker {
     }
 
     /// Deduplicates by `(server_name, raw_message_id)` when `raw_message_id` is present.
+    /// If an unconsumed reservation from a strictly older binding epoch still holds the key,
+    /// the newer epoch atomically supersedes it so rebind redelivery does not drop messages.
     pub fn register_enqueued(
         &mut self,
         delivery_id: impl Into<String>,
@@ -66,12 +68,33 @@ impl DeliveryTracker {
     ) -> bool {
         let delivery_id = delivery_id.into();
         let source_server = source_server.into();
-        if let Some(ref msg_id) = raw_message_id
-            && !self
-                .seen_server_msg_ids
-                .insert((source_server.clone(), msg_id.clone()))
-        {
-            return false;
+        if let Some(ref msg_id) = raw_message_id {
+            let key = (source_server.clone(), msg_id.clone());
+            if let Some(existing_id) = self.seen_server_msg_ids.get(&key).cloned() {
+                let can_supersede = self.records.get(&existing_id).is_some_and(|rec| {
+                    let unconsumed = matches!(
+                        rec.state,
+                        DeliveryState::Enqueued
+                            | DeliveryState::PausedByInterrupt
+                            | DeliveryState::DequeueRevalidated
+                    );
+                    let strictly_newer_epoch = match (&rec.binding_epoch, &binding_epoch) {
+                        (Some(old_ep), Some(new_ep)) => new_ep.binding_epoch > old_ep.binding_epoch,
+                        _ => false,
+                    };
+                    unconsumed && strictly_newer_epoch
+                });
+                if !can_supersede {
+                    return false;
+                }
+                if let Some(old_rec) = self.records.get_mut(&existing_id) {
+                    old_rec.state = DeliveryState::DroppedStale {
+                        reason: "superseded by newer binding epoch redelivery".to_string(),
+                    };
+                    old_rec.updated_at = Utc::now();
+                }
+            }
+            self.seen_server_msg_ids.insert(key, delivery_id.clone());
         }
         self.records.insert(
             delivery_id.clone(),
@@ -86,6 +109,25 @@ impl DeliveryTracker {
             },
         );
         true
+    }
+
+    /// Marks an enqueued channel delivery as recorded/consumed into a turn so subsequent
+    /// rebinds will never supersede or redeliver an already-consumed message.
+    pub fn mark_recorded_in_turn(&mut self, delivery_id: &str, turn_id: impl Into<String>) {
+        if let Some(rec) = self.records.get_mut(delivery_id)
+            && matches!(
+                rec.state,
+                DeliveryState::Enqueued
+                    | DeliveryState::PausedByInterrupt
+                    | DeliveryState::DequeueRevalidated
+                    | DeliveryState::Dispatching { .. }
+            )
+        {
+            let turn_id = turn_id.into();
+            rec.linked_turn_id = Some(turn_id.clone());
+            rec.state = DeliveryState::DeliveredToModel { turn_id };
+            rec.updated_at = Utc::now();
+        }
     }
 
     pub fn mark_dequeued(&mut self, delivery_id: &str) -> bool {
@@ -116,6 +158,38 @@ impl DeliveryTracker {
                 reason: reason.into(),
             };
             rec.updated_at = Utc::now();
+        }
+    }
+
+    /// Marks an unconsumed delivery as dropped stale and releases its `(server, raw_message_id)`
+    /// deduplication reservation so a rebound epoch can legitimately redeliver the message.
+    /// Already-dispatched or delivered records are never released.
+    pub fn release_stale_reservation(&mut self, delivery_id: &str, reason: impl Into<String>) {
+        let release_key = self.records.get_mut(delivery_id).and_then(|rec| {
+            if matches!(
+                rec.state,
+                DeliveryState::Enqueued
+                    | DeliveryState::PausedByInterrupt
+                    | DeliveryState::DequeueRevalidated
+            ) {
+                rec.state = DeliveryState::DroppedStale {
+                    reason: reason.into(),
+                };
+                rec.updated_at = Utc::now();
+                rec.raw_message_id
+                    .as_ref()
+                    .map(|msg_id| (rec.source_server.clone(), msg_id.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some(key) = release_key
+            && self
+                .seen_server_msg_ids
+                .get(&key)
+                .is_some_and(|owner| owner == delivery_id)
+        {
+            self.seen_server_msg_ids.remove(&key);
         }
     }
 
@@ -218,6 +292,49 @@ mod tests {
             Some(DeliveryState::DeliveryFailed { .. })
         ));
         assert!(!tracker.mark_delivered_to_model("d1"));
+    }
+
+    #[test]
+    fn release_stale_reservation_allows_rebound_redelivery_but_preserves_delivered_dedup() {
+        let mut tracker = DeliveryTracker::new();
+        assert!(tracker.register_enqueued("d1", "demo", Some("m1".to_string()), None));
+        // Stale unconsumed drop releases the dedup key so a rebound epoch can redeliver m1.
+        tracker.release_stale_reservation("d1", "epoch expired");
+        assert!(matches!(
+            tracker.get("d1").map(|r| &r.state),
+            Some(DeliveryState::DroppedStale { .. })
+        ));
+        assert!(tracker.register_enqueued("d2", "demo", Some("m1".to_string()), None));
+        assert!(tracker.mark_dequeued("d2"));
+        assert!(tracker.try_begin_dispatch("d2", "turn-1"));
+        assert!(tracker.mark_delivered_to_model("d2"));
+        // Calling release on an already-delivered record must NOT allow duplicate delivery.
+        tracker.release_stale_reservation("d2", "late stale");
+        assert!(!tracker.register_enqueued("d3", "demo", Some("m1".to_string()), None));
+    }
+
+    #[test]
+    fn newer_epoch_redelivery_supersedes_unconsumed_stale_entry_without_losing_dedup() {
+        let mut tracker = DeliveryTracker::new();
+        let make_epoch = |binding_epoch| ChannelBindingEpoch {
+            server_name: "demo".to_string(),
+            session_instance_id: "inst-1".to_string(),
+            thread_id: "t-1".to_string(),
+            session_epoch: 1,
+            binding_epoch,
+        };
+        let ep1 = make_epoch(1);
+        let ep2 = make_epoch(2);
+        assert!(tracker.register_enqueued("old-1", "demo", Some("m1".to_string()), Some(ep1)));
+        // Newer epoch redelivers m1 BEFORE old-1 is dequeued: must succeed and supersede old-1.
+        assert!(tracker.register_enqueued("new-2", "demo", Some("m1".to_string()), Some(ep2.clone())));
+        // Late stale release of old-1 must NOT erase new-2's dedup reservation.
+        tracker.release_stale_reservation("old-1", "expired");
+        assert!(!tracker.register_enqueued("dup-3", "demo", Some("m1".to_string()), Some(ep2)));
+        // Once new-2 is recorded in a turn, an even newer epoch cannot supersede it.
+        tracker.mark_recorded_in_turn("new-2", "turn-1");
+        let ep3 = make_epoch(3);
+        assert!(!tracker.register_enqueued("dup-4", "demo", Some("m1".to_string()), Some(ep3)));
     }
 
     #[test]
