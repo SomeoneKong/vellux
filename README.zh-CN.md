@@ -8,7 +8,7 @@
 2. **本地跨会话通讯** — 本机多会话发现与消息收发（`ListAgents` / `SendMessage`），开箱兼容 Claude Code 与 [`agy-link`](https://github.com/SomeoneKong/agy-link)，并提供 `idle`/`busy`/`waiting` 实时状态广播。
 3. **网关与网络增强** — 第三方 Provider 上行 `zstd` 压缩、`/v1/models` `ETag` / `304` 缓存与降级回退、可配置上游兼容客户端版本，以及可选 TUI 配额/消费提示屏蔽。
 
-> **上游基线**：`vellux 1.0.1+codex.0.179.0`（基于 `openai/codex` 提交 `254fb6369c`）。
+> **上游基线**：`vellux 1.0.2+codex.0.179.0`（基于 `openai/codex` 提交 `254fb6369c`）。
 > **快捷开关**：设置 `[vellux] cc_harness = false` 即可只使用 **Codex 原生能力 + 跨会话通讯 + 网关增强**；设置 `[vellux] enabled = false` 则关闭全部 `[vellux]` 运行时扩展（Harness、跨会话通讯、无头控制与额外 MCP 覆盖；Provider 级网络增强、`VELLUX_CLIENT_VERSION`、CLI 参数预处理与自更新禁用独立生效）。
 
 ---

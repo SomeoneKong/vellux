@@ -551,4 +551,55 @@ mod tests {
         assert_eq!(durable_job.status, CronJobStatus::PausedUntrustedOrMissingWorktree);
         Ok(())
     }
+
+    #[test]
+    fn durable_cron_with_null_owner_claims_on_resume_and_respects_ephemeral_vs_untrusted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let wt = tempfile::tempdir()?;
+        let rt = tempfile::tempdir()?;
+        let store = CronStore::new(wt.path(), rt.path());
+
+        let t0 = DateTime::from_timestamp(1_760_000_100, 0).expect("t0");
+        store.create_job(CronJob {
+            job_id: "j-legacy".to_string(),
+            expression: "*/5 * * * *".to_string(),
+            prompt: "ping".to_string(),
+            recurring: true,
+            durable: true,
+            worktree_root: wt.path().to_path_buf(),
+            timezone_offset_secs: -28_800,
+            status: CronJobStatus::Active,
+            expires_at: None,
+            created_at: t0,
+            last_claimed_minute: None,
+            consecutive_failures: 0,
+            owner_session_id: None,
+        })?;
+
+        // Ephemeral session (`allow_durable = false`) skips durable jobs without mutating status.
+        assert!(
+            store
+                .claim_due_occurrences_for_session(t0, true, Some("ephemeral-sess"), false)?
+                .is_empty()
+        );
+        assert_eq!(store.list_jobs()?[0].status, CronJobStatus::Active);
+
+        // Resumed non-ephemeral session claims legacy durable job with `owner_session_id: None`.
+        let claimed = store.claim_due_occurrences_for_session(t0, true, Some("resumed-sess"), true)?;
+        assert_eq!(claimed.len(), 1);
+        assert_eq!(claimed[0].job_id, "j-legacy");
+
+        // Untrusted non-ephemeral session transitions durable job to PausedUntrustedOrMissingWorktree.
+        let t1 = DateTime::from_timestamp(1_760_000_400, 0).expect("t1");
+        assert!(
+            store
+                .claim_due_occurrences_for_session(t1, false, Some("resumed-sess"), true)?
+                .is_empty()
+        );
+        assert_eq!(
+            store.list_jobs()?[0].status,
+            CronJobStatus::PausedUntrustedOrMissingWorktree
+        );
+        Ok(())
+    }
 }

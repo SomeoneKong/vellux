@@ -2,13 +2,13 @@ use std::sync::OnceLock;
 use std::sync::RwLock;
 
 /// Vellux's own semantic version (evolves independently of upstream Codex releases).
-pub const VELLUX_VERSION: &str = "1.0.1";
+pub const VELLUX_VERSION: &str = "1.0.2";
 
 /// Official upstream Codex CLI version that this Vellux build is based on and compatible with.
 pub const CODEX_COMPAT_VERSION: &str = "0.179.0";
 
 /// SemVer 2.0.0 dual-version string embedding both Vellux's version and the upstream Codex baseline.
-pub const VELLUX_SEMVER: &str = "1.0.1+codex.0.179.0";
+pub const VELLUX_SEMVER: &str = "1.0.2+codex.0.179.0";
 
 fn configured_upstream_version_slot() -> &'static RwLock<Option<String>> {
     static SLOT: OnceLock<RwLock<Option<String>>> = OnceLock::new();

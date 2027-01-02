@@ -2833,6 +2833,19 @@ impl Session {
             .clone()
     }
 
+    pub(crate) async fn current_cwd(&self) -> AbsolutePathBuf {
+        if let Some(cwd) = self
+            .services
+            .turn_environments
+            .configured_snapshot_now()
+            .local_environment_cwd()
+        {
+            return cwd;
+        }
+        let state = self.state.lock().await;
+        state.session_configuration.cwd().clone()
+    }
+
     pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
         self.services
             .agents_md_manager

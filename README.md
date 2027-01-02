@@ -9,7 +9,7 @@
 2. **Local Cross-Session Peer Messaging** — Local cross-session discovery and messaging (`ListAgents` / `SendMessage`) interoperable with Claude Code and [`agy-link`](https://github.com/SomeoneKong/agy-link), plus real-time `idle`/`busy`/`waiting` status broadcasting.
 3. **Gateway & Network Enhancements** — Per-provider uplink `zstd` request compression, resilient `/v1/models` `ETag` / `304` caching, configurable upstream-compatible client version reporting, and optional TUI usage-limit warning suppression.
 
-> **Upstream baseline**: `vellux 1.0.1+codex.0.179.0` (derived from `openai/codex` commit `254fb6369c`).
+> **Upstream baseline**: `vellux 1.0.2+codex.0.179.0` (derived from `openai/codex` commit `254fb6369c`).
 > **Master switches**: Set `[vellux] cc_harness = false` to run **Codex + peer messaging + gateway enhancements**, or `[vellux] enabled = false` to disable all `[vellux]` runtime extensions (harness, peer inbox, headless controls, and extra MCP overrides; provider-level network options, `VELLUX_CLIENT_VERSION`, CLI arg preprocessing, and disabled self-update operate independently).
 
 ---

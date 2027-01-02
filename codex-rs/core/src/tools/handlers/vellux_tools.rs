@@ -1472,7 +1472,27 @@ pub(crate) async fn deliver_background_notification(
     xml_body: String,
     card: Option<VelluxCard>,
 ) {
-    deliver_background_notification_inner(session, source_name, xml_body, card, None, None).await;
+    deliver_background_notification_inner(session, source_name, xml_body, card, None, None, None)
+        .await;
+}
+
+async fn deliver_background_notification_with_cwd(
+    session: &Arc<Session>,
+    source_name: &str,
+    xml_body: String,
+    card: Option<VelluxCard>,
+    hook_cwd: PathBuf,
+) {
+    deliver_background_notification_inner(
+        session,
+        source_name,
+        xml_body,
+        card,
+        None,
+        None,
+        Some(hook_cwd),
+    )
+    .await;
 }
 
 async fn deliver_channel_background_notification(
@@ -1489,6 +1509,7 @@ async fn deliver_channel_background_notification(
         Some(card),
         Some(epoch),
         Some(delivery_id),
+        None,
     )
     .await;
 }
@@ -1575,6 +1596,7 @@ async fn deliver_background_notification_inner(
     card: Option<VelluxCard>,
     channel_epoch: Option<vellux_core::ChannelBindingEpoch>,
     channel_delivery_id: Option<String>,
+    hook_cwd_override: Option<PathBuf>,
 ) {
     if let Some(ref epoch) = channel_epoch
         && !is_channel_binding_epoch_still_valid(session, epoch)
@@ -1626,10 +1648,11 @@ async fn deliver_background_notification_inner(
         tokio::spawn(async move {
             let cfg = hook_session.get_config().await;
             if cfg.vellux.uses_hooks() {
+                let hook_cwd = hook_cwd_override.unwrap_or_else(|| cfg.cwd.to_path_buf());
                 let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
                     &hook_session,
                     cfg.codex_home.as_path(),
-                    cfg.cwd.as_path(),
+                    hook_cwd.as_path(),
                     VelluxHookEvent::Notification,
                     &hook_source,
                     &hook_source,
@@ -1641,25 +1664,43 @@ async fn deliver_background_notification_inner(
     }
 }
 
-fn is_worktree_trusted(config: &crate::config::Config, worktree_root: &std::path::Path) -> bool {
-    let startup_wt = vellux_memory::resolve_project_memory_root(config.cwd.as_path());
-    let same_as_startup = dunce::canonicalize(worktree_root)
-        .ok()
-        .zip(dunce::canonicalize(&startup_wt).ok())
-        .is_some_and(|(a, b)| a == b);
-    if same_as_startup {
-        return config.active_project.is_trusted();
-    }
+fn is_worktree_trusted(
+    config: &crate::config::Config,
+    effective_cwd: &std::path::Path,
+    worktree_root: &std::path::Path,
+) -> bool {
     let Ok(toml) = crate::config::deserialize_config_toml_with_base(
         config.config_layer_stack.effective_config(),
         config.codex_home.as_path(),
     ) else {
         return false;
     };
+    let canonical_cwd = dunce::canonicalize(effective_cwd).ok();
+    let canonical_wt = canonical_cwd
+        .as_deref()
+        .map(vellux_memory::resolve_project_memory_root);
     let repo_root =
-        codex_git_utils::repository_identity(worktree_root).map(|id| id.primary_root.to_path_buf());
-    toml.get_active_project(worktree_root, repo_root.as_deref())
-        .is_some_and(|project| project.is_trusted())
+        codex_git_utils::repository_identity(canonical_wt.as_deref().unwrap_or(worktree_root))
+            .map(|id| id.primary_root.to_path_buf());
+    let project = toml
+        .get_active_project(effective_cwd, canonical_cwd.as_deref())
+        .or_else(|| toml.get_active_project(worktree_root, canonical_wt.as_deref()))
+        .or_else(|| {
+            repo_root
+                .as_deref()
+                .and_then(|root| toml.get_active_project(root, None))
+        });
+    !project.is_some_and(|project| project.is_untrusted())
+}
+
+fn cron_claim_policy(
+    config: &crate::config::Config,
+    effective_cwd: &std::path::Path,
+    worktree_root: &std::path::Path,
+) -> (bool, bool) {
+    let repo_trusted = is_worktree_trusted(config, effective_cwd, worktree_root);
+    let allow_durable = !config.ephemeral;
+    (repo_trusted, allow_durable)
 }
 
 fn verify_linked_worktree_identity(
@@ -1703,6 +1744,7 @@ fn verify_linked_worktree_identity(
 pub(crate) fn maybe_resume_durable_cron(
     session: &Arc<Session>,
     config: &crate::config::Config,
+    cwd: &std::path::Path,
 ) {
     if session.shutting_down.is_cancelled()
         || config.ephemeral
@@ -1711,9 +1753,9 @@ pub(crate) fn maybe_resume_durable_cron(
         return;
     }
     let state = VelluxToolsState::for_session(session);
-    let wt_root =
-        vellux_memory::resolve_project_memory_root(&state.effective_cwd(config.cwd.as_path()));
-    if !is_worktree_trusted(config, &wt_root) {
+    let effective_cwd = state.effective_cwd(cwd);
+    let wt_root = vellux_memory::resolve_project_memory_root(&effective_cwd);
+    if !is_worktree_trusted(config, &effective_cwd, &wt_root) {
         return;
     }
     let runtime_dir = project_runtime_dir(config.codex_home.as_path(), &wt_root);
@@ -1767,13 +1809,13 @@ fn ensure_cron_scheduler_running(state: &Arc<VelluxToolsState>, session: &Arc<Se
                     if !live_cfg.vellux.uses_automation_tools() {
                         continue;
                     }
+                    let live_cwd = live_session.current_cwd().await;
                     let live_state = VelluxToolsState::for_session(&live_session);
-                    let wt_root = vellux_memory::resolve_project_memory_root(
-                        &live_state.effective_cwd(live_cfg.cwd.as_path()),
-                    );
+                    let effective_cwd = live_state.effective_cwd(live_cwd.as_path());
+                    let wt_root = vellux_memory::resolve_project_memory_root(&effective_cwd);
                     let runtime_dir = project_runtime_dir(live_cfg.codex_home.as_path(), &wt_root);
-                    let repo_trusted = is_worktree_trusted(&live_cfg, &wt_root);
-                    let allow_durable = !live_cfg.ephemeral && repo_trusted;
+                    let (repo_trusted, allow_durable) =
+                        cron_claim_policy(&live_cfg, &effective_cwd, &wt_root);
                     if live_session.shutting_down.is_cancelled() || cancel.is_cancelled() {
                         break;
                     }
@@ -1795,11 +1837,12 @@ fn ensure_cron_scheduler_running(state: &Arc<VelluxToolsState>, session: &Arc<Se
                                 &occ.job_id,
                                 &occ.prompt,
                             );
-                            deliver_background_notification(
+                            deliver_background_notification_with_cwd(
                                 &live_session,
                                 "vellux_cron",
                                 xml,
                                 Some(card),
+                                effective_cwd.clone(),
                             )
                             .await;
                         }
@@ -2326,9 +2369,17 @@ impl ToolExecutor<ToolInvocation> for CronCreateHandler {
                     Ok(args) => args,
                     Err(err) => return VelluxToolOutcome::err(err, None),
                 };
-                let wt_root = vellux_memory::resolve_project_memory_root(
-                    &state.effective_cwd(turn.config.cwd.as_path()),
-                );
+                let effective_cwd = state.effective_cwd(turn.config.cwd.as_path());
+                let wt_root = vellux_memory::resolve_project_memory_root(&effective_cwd);
+                if !is_worktree_trusted(&turn.config, &effective_cwd, &wt_root) {
+                    return VelluxToolOutcome::err(
+                        FunctionCallError::RespondToModel(format!(
+                            "cannot create cron job in untrusted worktree `{}`",
+                            wt_root.display()
+                        )),
+                        None,
+                    );
+                }
                 let runtime_dir = project_runtime_dir(turn.config.codex_home.as_path(), &wt_root);
                 let store = CronStore::new(&wt_root, &runtime_dir);
                 let job_id = format!("cron-{}", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -2721,6 +2772,7 @@ impl ToolExecutor<ToolInvocation> for EnterWorktreeHandler {
                 maybe_resume_durable_cron(
                     &invocation.session,
                     &invocation.step_context.turn.config,
+                    invocation.step_context.turn.config.cwd.as_path(),
                 );
 
                 let action = if git_created {
@@ -2847,6 +2899,7 @@ impl ToolExecutor<ToolInvocation> for ExitWorktreeHandler {
                 maybe_resume_durable_cron(
                     &invocation.session,
                     &invocation.step_context.turn.config,
+                    invocation.step_context.turn.config.cwd.as_path(),
                 );
 
                 let mut removed = false;
@@ -6654,6 +6707,191 @@ mod tests {
         std::fs::remove_dir_all(&stale_plain)?;
         std::fs::create_dir_all(&stale_plain)?;
         assert!(verify_linked_worktree_identity(root_a.path(), &stale_plain).is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn is_worktree_trusted_allows_unset_and_trusted_and_blocks_explicit_untrusted()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use chrono::DateTime;
+        use codex_config::ConfigLayerEntry;
+        use codex_config::ConfigLayerSource;
+        use codex_config::ConfigLayerStack;
+        use codex_config::config_toml::ProjectConfig;
+        use codex_protocol::config_types::TrustLevel;
+        use codex_utils_absolute_path::AbsolutePathBuf;
+
+        let plain_unset = tempfile::tempdir()?;
+        let plain_untrusted = tempfile::tempdir()?;
+        let plain_trusted = tempfile::tempdir()?;
+        let repo_dir = tempfile::tempdir()?;
+        let linked_parent = tempfile::tempdir()?;
+        let linked_wt = linked_parent.path().join("linked-untrusted");
+
+        for args in [
+            vec!["init"],
+            vec!["config", "user.email", "test@example.com"],
+            vec!["config", "user.name", "Test"],
+        ] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo_dir.path())
+                .status()?;
+            assert!(st.success());
+        }
+        let repo_untrusted_sub = repo_dir.path().join("untrusted-sub");
+        std::fs::create_dir_all(&repo_untrusted_sub)?;
+        std::fs::write(repo_dir.path().join("README.md"), "hello\n")?;
+        for args in [vec!["add", "."], vec!["commit", "-m", "init"]] {
+            let st = std::process::Command::new("git")
+                .args(&args)
+                .current_dir(repo_dir.path())
+                .status()?;
+            assert!(st.success());
+        }
+        let st = std::process::Command::new("git")
+            .args(["worktree", "add", "--detach"])
+            .arg(&linked_wt)
+            .arg("HEAD")
+            .current_dir(repo_dir.path())
+            .status()?;
+        assert!(st.success());
+        let linked_sub = linked_wt.join("nested");
+        std::fs::create_dir_all(&linked_sub)?;
+
+        let mut config = crate::config::test_config().await;
+        config.cwd = AbsolutePathBuf::try_from(plain_unset.path().to_path_buf())?;
+        // Deliberately populate stale active_project to verify lookup uses config_layer_stack.
+        config.active_project = ProjectConfig {
+            trust_level: Some(TrustLevel::Untrusted),
+        };
+
+        let key = |p: &std::path::Path| -> Result<String, std::io::Error> {
+            Ok(dunce::canonicalize(p)?.display().to_string())
+        };
+        let toml_str = format!(
+            "[projects.{:?}]\ntrust_level = \"untrusted\"\n\
+             [projects.{:?}]\ntrust_level = \"trusted\"\n\
+             [projects.{:?}]\ntrust_level = \"untrusted\"\n\
+             [projects.{:?}]\ntrust_level = \"untrusted\"\n",
+            key(plain_untrusted.path())?,
+            key(plain_trusted.path())?,
+            key(&repo_untrusted_sub)?,
+            key(&linked_wt)?,
+        );
+        let parsed: toml::Value = toml::from_str(&toml_str)?;
+        config.config_layer_stack = ConfigLayerStack::new(
+            vec![ConfigLayerEntry::new(
+                ConfigLayerSource::User {
+                    file: AbsolutePathBuf::try_from(config.codex_home.join("config.toml"))?,
+                    profile: None,
+                },
+                parsed,
+            )],
+            Default::default(),
+            Default::default(),
+        )?;
+
+        // 1. Plain non-git dirs: unset & trusted allowed (even with stale active_project), untrusted blocked.
+        assert!(is_worktree_trusted(
+            &config,
+            plain_unset.path(),
+            plain_unset.path()
+        ));
+        assert!(is_worktree_trusted(
+            &config,
+            plain_trusted.path(),
+            plain_trusted.path()
+        ));
+        config.active_project = ProjectConfig { trust_level: None };
+        config.cwd = AbsolutePathBuf::try_from(plain_untrusted.path().to_path_buf())?;
+        assert!(!is_worktree_trusted(
+            &config,
+            plain_untrusted.path(),
+            plain_untrusted.path()
+        ));
+
+        // 2. Git repo with unset root + explicitly untrusted subdirectory.
+        let repo_wt = vellux_memory::resolve_project_memory_root(repo_dir.path());
+        assert!(is_worktree_trusted(&config, repo_dir.path(), &repo_wt));
+        assert!(!is_worktree_trusted(&config, &repo_untrusted_sub, &repo_wt));
+
+        // 3. Linked worktree explicitly untrusted while primary repo root is unset.
+        let linked_wt_root = vellux_memory::resolve_project_memory_root(&linked_sub);
+        assert!(!is_worktree_trusted(&config, &linked_wt, &linked_wt_root));
+        assert!(!is_worktree_trusted(&config, &linked_sub, &linked_wt_root));
+
+        // 4. End-to-end scheduler policy + CronStore behavior:
+        //    unset non-git dir claims, ephemeral skips without mutating, explicit untrusted pauses.
+        let rt_dir = tempfile::tempdir()?;
+        let t0 = DateTime::from_timestamp(1_760_000_100, 0).expect("t0");
+        let unset_store = CronStore::new(plain_unset.path(), rt_dir.path());
+        unset_store.create_job(CronJob {
+            job_id: "j-unset".to_string(),
+            expression: "*/5 * * * *".to_string(),
+            prompt: "ping".to_string(),
+            recurring: true,
+            durable: true,
+            worktree_root: plain_unset.path().to_path_buf(),
+            timezone_offset_secs: -28_800,
+            status: CronJobStatus::Active,
+            expires_at: None,
+            created_at: t0,
+            last_claimed_minute: None,
+            consecutive_failures: 0,
+            owner_session_id: None,
+        })?;
+        let mut ephemeral_cfg = config.clone();
+        ephemeral_cfg.ephemeral = true;
+        let (ep_trusted, ep_allow) =
+            cron_claim_policy(&ephemeral_cfg, plain_unset.path(), plain_unset.path());
+        assert!(ep_trusted && !ep_allow);
+        assert!(
+            unset_store
+                .claim_due_occurrences_for_session(t0, ep_trusted, Some("ep-s"), ep_allow)?
+                .is_empty()
+        );
+        assert_eq!(unset_store.list_jobs()?[0].status, CronJobStatus::Active);
+
+        let (live_trusted, live_allow) =
+            cron_claim_policy(&config, plain_unset.path(), plain_unset.path());
+        assert!(live_trusted && live_allow);
+        assert_eq!(
+            unset_store
+                .claim_due_occurrences_for_session(t0, live_trusted, Some("resumed-s"), live_allow)?
+                .len(),
+            1
+        );
+
+        let untrusted_rt = tempfile::tempdir()?;
+        let untrusted_store = CronStore::new(plain_untrusted.path(), untrusted_rt.path());
+        untrusted_store.create_job(CronJob {
+            job_id: "j-untrusted".to_string(),
+            expression: "*/5 * * * *".to_string(),
+            prompt: "ping".to_string(),
+            recurring: true,
+            durable: true,
+            worktree_root: plain_untrusted.path().to_path_buf(),
+            timezone_offset_secs: 0,
+            status: CronJobStatus::Active,
+            expires_at: None,
+            created_at: t0,
+            last_claimed_minute: None,
+            consecutive_failures: 0,
+            owner_session_id: Some("old-s".to_string()),
+        })?;
+        let (un_trusted, un_allow) =
+            cron_claim_policy(&config, plain_untrusted.path(), plain_untrusted.path());
+        assert!(!un_trusted && un_allow);
+        assert!(
+            untrusted_store
+                .claim_due_occurrences_for_session(t0, un_trusted, Some("new-s"), un_allow)?
+                .is_empty()
+        );
+        assert_eq!(
+            untrusted_store.list_jobs()?[0].status,
+            CronJobStatus::PausedUntrustedOrMissingWorktree
+        );
         Ok(())
     }
 }

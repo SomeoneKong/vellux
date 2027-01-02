@@ -2315,6 +2315,7 @@ impl Session {
                     session_configuration.environments.clone(),
                 )
                 .await;
+            let session_cwd = thread_config.cwd().clone();
             let is_primary_session =
                 thread_config.parent_thread_id.is_none() && !is_non_primary_source;
             let events = std::iter::once(Event {
@@ -2322,7 +2323,7 @@ impl Session {
                 msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
                     session_id,
                     thread_id,
-                    cwd: thread_config.cwd().clone(),
+                    cwd: session_cwd.clone(),
                     forked_from_id: thread_config.forked_from_thread_id,
                     parent_thread_id: thread_config.parent_thread_id,
                     thread_source: thread_config.thread_source,
@@ -2358,7 +2359,12 @@ impl Session {
                 crate::tools::handlers::vellux_tools::ensure_channel_notification_listener(&sess);
             }
             if is_primary_session && config.vellux.uses_automation_tools() {
-                crate::tools::handlers::vellux_tools::maybe_resume_durable_cron(&sess, &config);
+                let cron_cwd = sess.current_cwd().await;
+                crate::tools::handlers::vellux_tools::maybe_resume_durable_cron(
+                    &sess,
+                    &config,
+                    cron_cwd.as_path(),
+                );
             }
             if is_primary_session && config.vellux.uses_hooks() {
                 let _ = crate::tools::handlers::vellux_hooks::dispatch_vellux_hook(
